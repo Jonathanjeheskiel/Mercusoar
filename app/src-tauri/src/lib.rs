@@ -109,12 +109,17 @@ async fn find_hubs() -> Result<Vec<String>, String> {
 /// If the lab config pins a hub fingerprint, only that hub is accepted. The
 /// pin is read here from the config file, never taken from the page.
 #[tauri::command]
-fn hub_open(address: String, hello: client::Hello, events: Channel<client::HubEvent>) -> Result<u64, String> {
+fn hub_open(
+    webview: tauri::Webview,
+    address: String,
+    hello: client::Hello,
+    events: Channel<client::HubEvent>,
+) -> Result<u64, String> {
     let pin = load_config()?
         .and_then(|config| config.hub_fingerprint)
         .map(|text| secure::parse_fingerprint(&text).ok_or("hub_fingerprint is not valid"))
         .transpose()?;
-    client::open(&address, hello, pin, move |event| {
+    client::open(&address, hello, pin, webview.label(), move |event| {
         let _ = events.send(event);
     })
 }
@@ -203,6 +208,14 @@ fn local_ip() -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // A page that loads again (F5, Ctrl+R) can no longer reach the hub
+        // connections of the page before it: close them, so they do not stay
+        // on the hub as ghosts.
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                client::close_all_of(webview.label());
+            }
+        })
         .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

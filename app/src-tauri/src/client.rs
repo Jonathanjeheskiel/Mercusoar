@@ -71,10 +71,21 @@ enum Connected {
 const NOT_THE_HUB: &str = "Wrong passcode, or this is not the real hub";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-/// Open connections: id -> where `hub_send` puts messages.
-static OPEN: LazyLock<Mutex<HashMap<u64, mpsc::Sender<String>>>> = LazyLock::new(Default::default);
 
-fn open_connections() -> MutexGuard<'static, HashMap<u64, mpsc::Sender<String>>> {
+/// One open connection.
+struct Entry {
+    /// The window (webview label) that opened it. When that window's page
+    /// loads again (F5, Ctrl+R), its connections are closed, because the new
+    /// page cannot reach them and would open its own.
+    owner: String,
+    /// Where `hub_send` puts messages. Dropping it closes the connection.
+    tx: mpsc::Sender<String>,
+}
+
+/// Open connections by id.
+static OPEN: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(Default::default);
+
+fn open_connections() -> MutexGuard<'static, HashMap<u64, Entry>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -87,27 +98,30 @@ fn hub_address(address: &str) -> Result<SocketAddr, String> {
     Ok(SocketAddr::from((ip, hub::PORT)))
 }
 
-/// Start connecting to the hub at `address` in the background. With `pin`,
-/// only the hub whose key has that fingerprint is accepted.
-/// Returns the connection's id at once; `on_event` reports what happens.
+/// Start connecting to the hub at `address` in the background, for the
+/// window `owner`. With `pin`, only the hub whose key has that fingerprint is
+/// accepted. Returns the connection's id at once; `on_event` reports what
+/// happens.
 pub fn open(
     address: &str,
     hello: Hello,
     pin: Option<Fingerprint>,
+    owner: &str,
     on_event: impl Fn(HubEvent) + Send + Sync + 'static,
 ) -> Result<u64, String> {
-    open_at(hub_address(address)?, hello, pin, on_event)
+    open_at(hub_address(address)?, hello, pin, owner, on_event)
 }
 
 fn open_at(
     addr: SocketAddr,
     hello: Hello,
     pin: Option<Fingerprint>,
+    owner: &str,
     on_event: impl Fn(HubEvent) + Send + Sync + 'static,
 ) -> Result<u64, String> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel(OUTBOX_SIZE);
-    open_connections().insert(id, tx);
+    open_connections().insert(id, Entry { owner: owner.to_string(), tx });
     tauri::async_runtime::spawn(async move {
         match connect(addr, hello, pin).await {
             Ok(Connected::Ready(ws)) => {
@@ -129,14 +143,21 @@ fn open_at(
 /// Send one message (JSON text) on connection `id`. Dropped if it is not open,
 /// like a WebSocket that is not connected.
 pub fn send(id: u64, text: String) {
-    if let Some(tx) = open_connections().get(&id) {
-        let _ = tx.try_send(text);
+    if let Some(entry) = open_connections().get(&id) {
+        let _ = entry.tx.try_send(text);
     }
 }
 
 /// Close connection `id`. A `Closed` event follows.
 pub fn close(id: u64) {
     open_connections().remove(&id);
+}
+
+/// Close every connection that window `owner` opened. Called when its page
+/// loads again, so a reload does not leave a ghost student or assistant on
+/// the hub (holding its PC number and one of the PC's 4 connections).
+pub fn close_all_of(owner: &str) {
+    open_connections().retain(|_, entry| entry.owner != owner);
 }
 
 /// Connect with TLS, open the WebSocket and say who this window is.
@@ -255,11 +276,25 @@ pub(crate) mod tests {
     ) -> (u64, mpsc::UnboundedReceiver<HubEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let id = open_at(addr, hello, pin, move |e| {
+        let id = open_at(addr, hello, pin, "test", move |e| {
             let _ = tx.send(e);
         })
         .unwrap();
         (id, rx)
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_window_closes_only_its_own_connections() {
+        // A port that accepts TCP but never answers, so both stay connecting.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap();
+        let hello = || Hello::HelloStudent { pc: 5 };
+        let mine = open_at(addr, hello(), None, "reloaded", |_| {}).unwrap();
+        let other = open_at(addr, hello(), None, "other", |_| {}).unwrap();
+        close_all_of("reloaded");
+        let open = open_connections();
+        assert!(!open.contains_key(&mine));
+        assert!(open.contains_key(&other));
     }
 
     #[tokio::test]
