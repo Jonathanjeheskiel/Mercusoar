@@ -150,6 +150,15 @@ fn beam_stop() {
     beam::stop();
 }
 
+/// An assistant asked to see this screen: bring the window forward (the
+/// student is probably in their code editor) and flash it in the taskbar.
+#[tauri::command]
+fn beam_attention(window: tauri::Window) {
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+}
+
 /// Where the window was before it became the Beam bar.
 struct BeforeBar {
     position: tauri::PhysicalPosition<i32>,
@@ -286,7 +295,7 @@ pub fn run() {
                 let _ = bar_off(&webview.window());
             }
         })
-        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook, beam_start, beam_stop, beam_bar])
+        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook, beam_start, beam_stop, beam_bar, beam_attention])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

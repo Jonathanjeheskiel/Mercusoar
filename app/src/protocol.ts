@@ -24,13 +24,25 @@ export type MyFlare = {
 export const FIRST_TASK = 1;
 export const LAST_TASK = 30;
 
+/** Longest Beam hint an assistant can send (MAX_HINT_LEN in hub.rs). */
+export const MAX_HINT = 300;
+
+/** Where an assistant's Beam request stands. */
+export type BeamPhase = "asking" | "viewing" | "declined" | "ended";
+
 /** Messages the hub sends to us. */
 export type HubMessage =
   | { type: "state"; now_ms: number; flares: Flare[]; online: number[] } // assistants only
   | { type: "my_flare"; flare: MyFlare | null } // students only
   | { type: "resolved" } // students: your Flare was answered
   | { type: "auth_ok" }
-  | { type: "auth_error"; message: string };
+  | { type: "auth_error"; message: string }
+  // Beam, students: an assistant asks to see this screen; a hint; it ended.
+  | { type: "beam_ask"; assistant: string }
+  | { type: "beam_hint"; text: string }
+  | { type: "beam_end"; reason: string }
+  // Beam, assistants: where my request for Flare `id` stands.
+  | { type: "beam_state"; id: number; state: BeamPhase; reason: string | null };
 
 /**
  * Who this window is. The connection in Rust (client.rs) uses it once after
@@ -48,4 +60,10 @@ export type ClientMessage =
   | { type: "claim"; id: number }
   | { type: "release"; id: number }
   | { type: "resolve"; id: number }
-  | { type: "projected"; id: number }; // shown at the front; counted in the Logbook
+  | { type: "projected"; id: number } // shown at the front; counted in the Logbook
+  // Beam (assistants): ask to see the screen of a Flare I claimed, send a hint, stop.
+  | { type: "beam_request"; id: number }
+  | { type: "beam_hint"; id: number; text: string }
+  // Beam (students): answer the request; stop sharing.
+  | { type: "beam_answer"; allow: boolean }
+  | { type: "beam_stop"; id?: number };

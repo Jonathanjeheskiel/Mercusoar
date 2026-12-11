@@ -316,3 +316,48 @@ textarea {
   cursor: pointer;
 }
 .hub-choice:hover { border-color: var(--color-amber); }
+
+/* ===== Beam, student side ===== */
+.beam-consent { border-left: 3px solid var(--color-amber); padding-left: var(--space-4); }
+.beam-actions { display: flex; gap: var(--space-3); }
+.beam-actions > * { flex: 1; }
+/* The whole window while sharing: a small always-on-top bar (beam_bar). */
+.beam-bar {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-navy);
+  border: 2px solid var(--color-amber);
+  overflow-y: auto;
+}
+.beam-bar-row { display: flex; align-items: center; gap: var(--space-3); }
+.beam-bar-row strong { flex: 1; }
+.beam-dot {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--color-error);
+  animation: flare-pulse 1.6s ease-in-out infinite;
+}
+.btn-stop {
+  font: inherit;
+  font-weight: 700;
+  min-height: 40px;
+  padding: 0 var(--space-6);
+  border-radius: 8px;
+  border: 0;
+  background: var(--color-error);
+  color: var(--color-navy);
+  cursor: pointer;
+}
+.btn-stop:hover { filter: brightness(1.08); }
+.beam-hint {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--color-teal);
+  background: var(--color-card);
+  overflow-wrap: anywhere;
+}
