@@ -31,6 +31,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 ring = "0.17"
 spake2 = "0.4"
 rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

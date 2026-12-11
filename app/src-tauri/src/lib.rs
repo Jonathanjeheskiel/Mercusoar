@@ -1,6 +1,7 @@
 mod client;
 mod discovery;
 mod hub;
+mod logbook;
 mod secure;
 
 use std::net::{Ipv4Addr, UdpSocket};
