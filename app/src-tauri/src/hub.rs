@@ -37,6 +37,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::logbook::{self, Logbook};
 use crate::secure::{self, Binding, HubKey, HubLogin};
 
 /// TCP port the hub listens on. Every PC must use the same port.
@@ -78,6 +79,8 @@ struct Flare {
     id: u64,
     pc: u32,
     question: String,
+    /// The lab task the student is stuck on (1 to 30), if they gave one.
+    task: Option<u32>,
     created_ms: u64,
     /// Name of the assistant who clicked "I'll take it", e.g. "Front".
     claimed_by: Option<String>,
@@ -97,13 +100,20 @@ enum ClientMsg {
     // with `auth_challenge`, and the assistant finishes with `assistant_confirm`.
     HelloAssistant { name: String, spake: String },
     AssistantConfirm { confirm: String },
-    // Student actions
-    Flare { question: String },
+    // Student actions. `task` is optional, so older apps still work.
+    Flare {
+        question: String,
+        #[serde(default)]
+        task: Option<u32>,
+    },
     Cancel,
     // Assistant actions
     Claim { id: u64 },
     Release { id: u64 },
     Resolve { id: u64 },
+    /// The question was shown on the projector ("Explain at the front").
+    /// Only counted in the Logbook.
+    Projected { id: u64 },
 }
 
 enum Role {
@@ -152,11 +162,14 @@ struct Hub {
     failed_auth: HashMap<IpAddr, (u32, Instant)>,
     /// Open Flares, oldest first. This order IS the fair queue.
     flares: Vec<Flare>,
+    /// Record of every Flare on this PC. None if it could not be opened:
+    /// the hub works the same without it.
+    logbook: Option<Logbook>,
 }
 
 type SharedHub = Arc<Mutex<Hub>>;
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -203,6 +216,15 @@ impl Hub {
             clients: HashMap::new(),
             failed_auth: HashMap::new(),
             flares: Vec::new(),
+            logbook: None,
+        }
+    }
+
+    /// Write one change to the Logbook, if there is one. A failed write is
+    /// reported and otherwise ignored: the queue matters more than the log.
+    fn log(&self, write: impl FnOnce(&Logbook) -> Result<(), String>) {
+        if let Some(Err(e)) = self.logbook.as_ref().map(write) {
+            eprintln!("{e}");
         }
     }
 
@@ -269,28 +291,40 @@ impl Hub {
                 let ip = c.ip;
                 self.failed_auth.remove(&ip);
             }
-            ClientMsg::Flare { question } => {
+            ClientMsg::Flare { question, task } => {
                 let Some(pc) = self.student_pc(cid) else { return true };
                 let Some(ip) = self.clients.get(&cid).map(|c| c.ip) else { return true };
                 let question: String = question.trim().chars().take(MAX_QUESTION_LEN).collect();
+                // A task number outside the lab's tasks is dropped, not refused.
+                let task = task.filter(|t| logbook::TASKS.contains(t));
                 // One open Flare per PC: sending again just updates the question
                 // and keeps the student's place in the queue.
-                if let Some(f) = self.flares.iter_mut().find(|f| f.pc == pc) {
-                    f.question = question;
+                let (id, created_ms) = if let Some(f) = self.flares.iter_mut().find(|f| f.pc == pc) {
+                    f.question = question.clone();
+                    f.task = task;
+                    (f.id, f.created_ms)
                 } else {
                     self.next_flare_id += 1;
+                    let (id, created_ms) = (self.next_flare_id, now_ms());
                     self.flares.push(Flare {
-                        id: self.next_flare_id,
+                        id,
                         pc,
-                        question,
-                        created_ms: now_ms(),
+                        question: question.clone(),
+                        task,
+                        created_ms,
                         claimed_by: None,
                         ip,
                     });
-                }
+                    (id, created_ms)
+                };
+                self.log(|log| log.flare_sent(id, pc, task, &question, created_ms));
             }
             ClientMsg::Cancel => {
                 if let Some(pc) = self.student_pc(cid) {
+                    let now = now_ms();
+                    for f in self.flares.iter().filter(|f| f.pc == pc) {
+                        self.log(|log| log.cancelled(f.id, now));
+                    }
                     self.flares.retain(|f| f.pc != pc);
                 }
             }
@@ -300,7 +334,8 @@ impl Hub {
                 // never walk to the same student.
                 if let Some(f) = self.flares.iter_mut().find(|f| f.id == id) {
                     if f.claimed_by.is_none() {
-                        f.claimed_by = Some(name);
+                        f.claimed_by = Some(name.clone());
+                        self.log(|log| log.claimed(id, &name, now_ms()));
                     }
                 }
             }
@@ -310,6 +345,7 @@ impl Hub {
                 let Some(name) = self.assistant_name(cid) else { return true };
                 if let Some(f) = self.flares.iter_mut().find(|f| f.id == id && f.claimed_by.as_ref() == Some(&name)) {
                     f.claimed_by = None;
+                    self.log(|log| log.released(id));
                 }
             }
             ClientMsg::Resolve { id } => {
@@ -318,8 +354,14 @@ impl Hub {
                     self.flares.iter().position(|f| f.id == id && f.claimed_by.as_ref() == Some(&name))
                 {
                     let pc = self.flares.remove(pos).pc;
+                    self.log(|log| log.resolved(id, now_ms()));
                     // Tell that student their question was answered.
                     self.send_to_pc(pc, json!({ "type": "resolved" }));
+                }
+            }
+            ClientMsg::Projected { id } => {
+                if self.assistant_name(cid).is_some() && self.flares.iter().any(|f| f.id == id) {
+                    self.log(|log| log.projected(id));
                 }
             }
         }
@@ -334,8 +376,13 @@ impl Hub {
         let Role::Assistant(name) = c.role else { return };
         let still_here = self.clients.values().any(|c| matches!(&c.role, Role::Assistant(n) if *n == name));
         if !still_here {
+            let mut released = Vec::new();
             for f in self.flares.iter_mut().filter(|f| f.claimed_by.as_ref() == Some(&name)) {
                 f.claimed_by = None;
+                released.push(f.id);
+            }
+            for id in released {
+                self.log(|log| log.released(id));
             }
         }
     }
@@ -445,6 +492,7 @@ impl Hub {
                         let f = &self.flares[i];
                         json!({
                             "question": f.question,
+                            "task": f.task,
                             "position": i + 1,
                             "claimed_by": f.claimed_by,
                         })
@@ -464,16 +512,16 @@ impl Hub {
     }
 }
 
-/// Start listening on every network interface, signing with `key`. Returns
-/// the session passcode once the port is open, then keeps accepting
-/// connections in the background.
-pub async fn start(key: &HubKey) -> Result<String, String> {
-    start_on(PORT, key).await.map(|(passcode, _)| passcode)
+/// Start listening on every network interface, signing with `key` and
+/// recording Flares in `logbook` (if any). Returns the session passcode once
+/// the port is open, then keeps accepting connections in the background.
+pub async fn start(key: &HubKey, logbook: Option<Logbook>) -> Result<String, String> {
+    start_on(PORT, key, logbook).await.map(|(passcode, _)| passcode)
 }
 
 /// Same as `start`, on any port (0 = pick a free one). Returns the passcode
 /// and the port actually used.
-async fn start_on(port: u16, key: &HubKey) -> Result<(String, u16), String> {
+async fn start_on(port: u16, key: &HubKey, logbook: Option<Logbook>) -> Result<(String, u16), String> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .await
         .map_err(|e| format!("could not open port {port}: {e}"))?;
@@ -481,7 +529,9 @@ async fn start_on(port: u16, key: &HubKey) -> Result<(String, u16), String> {
 
     let passcode = new_passcode()?;
     let tls = secure::hub_tls(key)?;
-    let hub: SharedHub = Arc::new(Mutex::new(Hub::new(passcode.clone())));
+    let mut state = Hub::new(passcode.clone());
+    state.logbook = logbook;
+    let hub: SharedHub = Arc::new(Mutex::new(state));
     let limits = Arc::new(ConnLimits::default());
     tauri::async_runtime::spawn(async move {
         loop {
@@ -865,7 +915,7 @@ mod tests {
         use tokio_tungstenite::connect_async;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-        let (passcode, port) = start_on(0, &HubKey::generate().unwrap()).await.unwrap();
+        let (passcode, port) = start_on(0, &HubKey::generate().unwrap(), None).await.unwrap();
         let url = format!("ws://127.0.0.1:{port}");
 
         async fn next_json<S>(ws: &mut S) -> serde_json::Value
@@ -950,7 +1000,7 @@ mod tests {
         use crate::client::{self, tests::open_test, Hello, HubEvent};
         use tokio::io::AsyncWriteExt;
 
-        let (passcode, hub_port) = start_on(0, &HubKey::generate().unwrap()).await.unwrap();
+        let (passcode, hub_port) = start_on(0, &HubKey::generate().unwrap(), None).await.unwrap();
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_port = proxy.local_addr().unwrap().port();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -1022,7 +1072,7 @@ mod tests {
         use rustls::pki_types::ServerName;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (passcode, hub_port) = start_on(0, &HubKey::generate().unwrap()).await.unwrap();
+        let (passcode, hub_port) = start_on(0, &HubKey::generate().unwrap(), None).await.unwrap();
         let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fake_port = fake.local_addr().unwrap().port();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -1086,7 +1136,7 @@ mod tests {
 
         let key = HubKey::generate().unwrap();
         let pin = Some(key.fingerprint());
-        let (_, hub_port) = start_on(0, &key).await.unwrap();
+        let (_, hub_port) = start_on(0, &key, None).await.unwrap();
 
         async fn first_event(port: u16, pin: Option<secure::Fingerprint>) -> HubEvent {
             let (_, mut events) = open_pinned(port, Hello::HelloStudent { pc: 9 }, pin);
@@ -1097,7 +1147,7 @@ mod tests {
         assert_eq!(first_event(hub_port, pin).await, HubEvent::Open);
 
         // A hub with another key (a classmate's copy of Mercusoar): refused.
-        let (_, other_port) = start_on(0, &HubKey::generate().unwrap()).await.unwrap();
+        let (_, other_port) = start_on(0, &HubKey::generate().unwrap(), None).await.unwrap();
         assert_eq!(first_event(other_port, pin).await, HubEvent::Closed);
         assert_eq!(first_event(other_port, None).await, HubEvent::Open); // unpinned PCs accept it
 
@@ -1132,7 +1182,7 @@ mod tests {
         assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
         assert!(log_in_as(&mut hub, back, &mut r2, "Back", "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
-        hub.handle(s, ClientMsg::Flare { question: "".into() });
+        hub.handle(s, ClientMsg::Flare { question: "".into(), task: None });
         let id = hub.flares[0].id;
 
         hub.handle(back, ClientMsg::Resolve { id }); // unclaimed: nothing happens
@@ -1152,11 +1202,82 @@ mod tests {
         let (s, _r2) = connect(&mut hub);
         assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
-        hub.handle(s, ClientMsg::Flare { question: "".into() });
+        hub.handle(s, ClientMsg::Flare { question: "".into(), task: None });
         let id = hub.flares[0].id;
         hub.handle(front, ClientMsg::Claim { id });
         hub.disconnect(front);
         assert!(hub.flares[0].claimed_by.is_none());
+    }
+
+    /// A hub that records into an in-memory Logbook.
+    fn hub_with_logbook() -> Hub {
+        let mut hub = Hub::new("K7Q-4MZ".into());
+        hub.logbook = Some(Logbook::open_in_memory(now_ms()).unwrap());
+        hub
+    }
+
+    fn logged(hub: &Hub) -> Vec<(u64, u32, Option<u32>, String, i64, i64)> {
+        hub.logbook.as_ref().unwrap().summary()
+    }
+
+    #[test]
+    fn every_change_to_a_flare_is_written_to_the_logbook() {
+        let mut hub = hub_with_logbook();
+        let (front, mut r1) = connect(&mut hub);
+        let (s7, _r7) = connect_from(&mut hub, "192.168.1.7");
+        let (s9, _r9) = connect_from(&mut hub, "192.168.1.9");
+        assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
+        hub.handle(s7, ClientMsg::HelloStudent { pc: 7 });
+        hub.handle(s9, ClientMsg::HelloStudent { pc: 9 });
+        hub.handle(s7, ClientMsg::Flare { question: "loop never ends".into(), task: Some(3) });
+        hub.handle(s9, ClientMsg::Flare { question: "?".into(), task: Some(99) }); // not a task
+        let (a, b) = (hub.flares[0].id, hub.flares[1].id);
+        assert_eq!((hub.flares[0].task, hub.flares[1].task), (Some(3), None));
+
+        hub.handle(front, ClientMsg::Claim { id: a });
+        hub.handle(front, ClientMsg::Projected { id: a });
+        hub.handle(front, ClientMsg::Release { id: a });
+        hub.handle(front, ClientMsg::Claim { id: a });
+        hub.handle(front, ClientMsg::Resolve { id: a });
+        // Students cannot count projections.
+        hub.handle(s9, ClientMsg::Projected { id: b });
+        hub.handle(s9, ClientMsg::Cancel);
+
+        assert_eq!(
+            logged(&hub),
+            vec![(a, 7, Some(3), "resolved".to_string(), 1, 1), (b, 9, None, "cancelled".to_string(), 0, 0)]
+        );
+    }
+
+    #[test]
+    fn claims_released_by_a_leaving_assistant_are_logged() {
+        let mut hub = hub_with_logbook();
+        let (front, mut r1) = connect(&mut hub);
+        let (s, _r2) = connect_from(&mut hub, "192.168.1.12");
+        assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
+        hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
+        hub.handle(s, ClientMsg::Flare { question: "".into(), task: None });
+        let id = hub.flares[0].id;
+        hub.handle(front, ClientMsg::Claim { id });
+        hub.disconnect(front);
+        assert_eq!(logged(&hub), vec![(id, 12, None, "open".to_string(), 1, 0)]);
+    }
+
+    #[test]
+    fn a_flare_without_a_task_from_an_older_app_is_accepted() {
+        let msg: ClientMsg = serde_json::from_str(r#"{"type":"flare","question":"hi"}"#).unwrap();
+        assert!(matches!(msg, ClientMsg::Flare { task: None, .. }));
+        let msg: ClientMsg = serde_json::from_str(r#"{"type":"flare","question":"hi","task":4}"#).unwrap();
+        assert!(matches!(msg, ClientMsg::Flare { task: Some(4), .. }));
+    }
+
+    #[test]
+    fn the_hub_works_without_a_logbook() {
+        let mut hub = Hub::new("K7Q-4MZ".into());
+        let (s, _r) = connect_from(&mut hub, "192.168.1.12");
+        hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
+        assert!(hub.handle(s, ClientMsg::Flare { question: "still queued".into(), task: Some(2) }));
+        assert_eq!(hub.flares.len(), 1);
     }
 
     #[test]
@@ -1196,7 +1317,7 @@ mod tests {
         let mut hub = Hub::new("K7Q-4MZ".into());
         let (real, ok) = student_hello(&mut hub, "192.168.1.7", 7);
         assert!(ok);
-        hub.handle(real, ClientMsg::Flare { question: "secret".into() });
+        hub.handle(real, ClientMsg::Flare { question: "secret".into(), task: None });
 
         let (fake, ok) = student_hello(&mut hub, "192.168.1.9", 7);
         assert!(!ok);
@@ -1244,7 +1365,7 @@ mod tests {
         let mut hub = Hub::new("K7Q-4MZ".into());
         let (s, _rx) = connect(&mut hub);
         hub.handle(s, ClientMsg::HelloStudent { pc: 7 });
-        hub.handle(s, ClientMsg::Flare { question: "help".into() });
+        hub.handle(s, ClientMsg::Flare { question: "help".into(), task: None });
         let id = hub.flares[0].id;
         hub.handle(s, ClientMsg::Claim { id });
         hub.handle(s, ClientMsg::Resolve { id });
@@ -1262,8 +1383,8 @@ mod tests {
         assert!(log_in(&mut hub, a, &mut a_rx, "K7Q-4MZ"));
         hub.handle(s7, ClientMsg::HelloStudent { pc: 7 });
         hub.handle(s9, ClientMsg::HelloStudent { pc: 9 });
-        hub.handle(s9, ClientMsg::Flare { question: "first".into() });
-        hub.handle(s7, ClientMsg::Flare { question: "second".into() });
+        hub.handle(s9, ClientMsg::Flare { question: "first".into(), task: None });
+        hub.handle(s7, ClientMsg::Flare { question: "second".into(), task: None });
         hub.broadcast();
 
         // Assistant sees both Flares with PC numbers, oldest first.
@@ -1291,7 +1412,7 @@ mod tests {
         assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
         assert!(log_in_as(&mut hub, back, &mut r2, "Back", "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
-        hub.handle(s, ClientMsg::Flare { question: "".into() });
+        hub.handle(s, ClientMsg::Flare { question: "".into(), task: None });
         let id = hub.flares[0].id;
         hub.handle(front, ClientMsg::Claim { id });
         hub.handle(back, ClientMsg::Claim { id });

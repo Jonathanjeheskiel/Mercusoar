@@ -14,11 +14,15 @@ use tokio::sync::Mutex;
 /// File in the app's data folder (%APPDATA%\id.mercusoar.app) that holds the
 /// hub's key. Its fingerprint is what lab PCs pin, so keep this file.
 const HUB_KEY_FILE: &str = "hub-key.der";
+/// File in the same folder that holds the Logbook (every Flare, see logbook.rs).
+const LOGBOOK_FILE: &str = "logbook.db";
 
 /// The hub running in this app, if this PC hosts it.
 struct Hosted {
     passcode: String,
     fingerprint: String,
+    /// Why the Logbook is off, if it could not be opened.
+    logbook_error: Option<String>,
 }
 static HUB: Mutex<Option<Hosted>> = Mutex::const_new(None);
 
@@ -30,6 +34,8 @@ struct HubInfo {
     passcode: String,
     /// The hub key's fingerprint, for `hub_fingerprint` in the lab config.
     fingerprint: String,
+    /// Set when the Logbook is off. The hub works the same without it.
+    logbook_error: Option<String>,
 }
 
 /// Called by the assistant window that hosts the hub (usually PC 1).
@@ -40,8 +46,17 @@ async fn start_hub(app: tauri::AppHandle) -> Result<HubInfo, String> {
     if saved.is_none() {
         let dir = app.path().app_data_dir().map_err(|e| format!("no app data folder: {e}"))?;
         let key = secure::HubKey::load_or_create(&dir.join(HUB_KEY_FILE))?;
-        let passcode = hub::start(&key).await?;
-        *saved = Some(Hosted { passcode, fingerprint: secure::fingerprint_text(&key.fingerprint()) });
+        // Record every Flare on this PC. If that fails, the hub still runs.
+        let (logbook, logbook_error) = match logbook::Logbook::open(&dir.join(LOGBOOK_FILE), hub::now_ms()) {
+            Ok(log) => (Some(log), None),
+            Err(e) => {
+                eprintln!("the Logbook is off: {e}");
+                (None, Some(e))
+            }
+        };
+        let passcode = hub::start(&key, logbook).await?;
+        let fingerprint = secure::fingerprint_text(&key.fingerprint());
+        *saved = Some(Hosted { passcode, fingerprint, logbook_error });
         // Let student PCs find this hub without typing its address. If this
         // fails, the hub still works: students can type the address.
         let responder = match discovery::new_hub_id() {
@@ -57,7 +72,27 @@ async fn start_hub(app: tauri::AppHandle) -> Result<HubInfo, String> {
         address: format!("{}:{}", local_ip(), hub::PORT),
         passcode: hosted.passcode.clone(),
         fingerprint: hosted.fingerprint.clone(),
+        logbook_error: hosted.logbook_error.clone(),
     })
+}
+
+#[derive(Serialize)]
+struct LogbookExport {
+    /// Where the CSV was saved.
+    path: String,
+    /// How many Flares it holds (all sessions).
+    flares: usize,
+}
+
+/// Saves the Logbook of this PC (the hub PC) as a CSV file in
+/// Documents\Mercusoar, named after the current date and time.
+#[tauri::command]
+async fn export_logbook(app: tauri::AppHandle) -> Result<LogbookExport, String> {
+    let db = app.path().app_data_dir().map_err(|e| format!("no app data folder: {e}"))?.join(LOGBOOK_FILE);
+    let docs = app.path().document_dir().map_err(|e| format!("no Documents folder: {e}"))?;
+    let out = docs.join("Mercusoar").join(format!("logbook-{}.csv", logbook::local_stamp()));
+    let flares = logbook::export_file(&db, &out)?;
+    Ok(LogbookExport { path: out.display().to_string(), flares })
 }
 
 /// Looks for hubs on the local network for about 1.5 seconds.
@@ -168,7 +203,7 @@ fn local_ip() -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close])
+        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

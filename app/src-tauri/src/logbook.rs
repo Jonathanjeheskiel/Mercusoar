@@ -135,11 +135,34 @@ impl Logbook {
         self.conn.execute(sql, params).map(|_| ()).map_err(|e| format!("Logbook: {e}"))
     }
 
+    /// This session's Flares as (id, pc, task, outcome, times released,
+    /// times shown at the front), for tests.
+    #[cfg(test)]
+    pub fn summary(&self) -> Vec<(u64, u32, Option<u32>, String, i64, i64)> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, pc, task, outcome, released, projected FROM flares WHERE session_id = ?1 ORDER BY id")
+            .unwrap();
+        stmt.query_map([self.session], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
     /// Writes every session's Flares to `out` as CSV. Returns how many rows.
     #[cfg(test)]
     pub fn export_csv(&self, out: &Path) -> Result<usize, String> {
         write_csv(&self.conn, out)
     }
+}
+
+/// This PC's local date and time as "2026-12-12-0930", for file names.
+pub fn local_stamp() -> String {
+    Connection::open_in_memory()
+        .and_then(|c| c.query_row("SELECT strftime('%Y-%m-%d-%H%M', 'now', 'localtime')", [], |r| r.get(0)))
+        .unwrap_or_else(|_| "export".into())
 }
 
 /// Exports the Logbook file at `db` to `out` as CSV, reading it without
