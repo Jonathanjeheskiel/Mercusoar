@@ -65,7 +65,7 @@ Mercusoar is a Windows desktop app that runs on every lab PC. It turns the raise
 
 ### Features in this prototype
 
-- **Anonymous Flare.** One button plus an optional question of up to 200 characters. Nothing appears on any other student's screen.
+- **Anonymous Flare.** One button plus an optional question of up to 200 characters and an optional task number (1 to 30). Nothing appears on any other student's screen.
 - **Lab Chart.** A live map of the room's 40 seats. A seat pulses amber while its Flare is waiting and turns teal once an assistant has claimed it.
 - **Fair queue.** Flares are first-come, first-served. Each one shows how long it has been waiting, and each student sees their own place in line.
 - **Two assistants, no double work.** An assistant claims a Flare with "I'll take it", and the other assistant sees that it is taken.
@@ -73,6 +73,7 @@ Mercusoar is a Windows desktop app that runs on every lab PC. It turns the raise
 - **Assistant lock.** The assistant view needs a passcode that changes every session. A PC that guesses wrong too many times is locked out.
 - **Encrypted connections.** Every connection between a lab PC and the hub uses TLS 1.3, so another laptop on the same Wi-Fi cannot read Flares, PC numbers or the passcode. The passcode itself is never sent, an assistant's app refuses a fake hub, and lab PCs with the hub's fingerprint in their config refuse one too.
 - **Lab config file.** Each lab PC can be fixed to its role and PC number, so students can't pick the assistant role.
+- **Logbook.** The hub PC records every Flare in a local SQLite file: its task, when it was sent, claimed and closed, how it ended, and how often it was shown at the front. The Front assistant exports it as a CSV file with one click.
 
 ### What makes it different
 
@@ -94,7 +95,8 @@ A help button on its own is not new. Classroom suites such as Veyon, NetSupport 
 | ✅ Built | **Encrypted connections** (TLS 1.3), and an assistant login (SPAKE2) that never sends the passcode and refuses a fake hub |
 | ✅ Built | **Hub fingerprint** in the lab config, so student PCs also refuse a fake hub |
 | 🔜 Next | **Beam**: after a Flare, the assistant can ask to view that student's screen and send a private hint. Nothing opens until the student approves, a bar stays on screen with a Stop button, and remote control needs a second approval. |
-| 🔜 Next | **Logbook**: a history of help requests, stored in SQLite, with a session summary by task so assistants see which tasks students struggle with |
+| ✅ Built | **Logbook v0**: every Flare recorded in SQLite on the hub PC (task, wait and help times, outcome, times shown at the front), exported as CSV |
+| 🔜 Next | **Session summary** from the Logbook (FD2): Flares per task, waiting times and the questions shown at the front most, so assistants and course coordinators see which tasks students struggle with |
 | 🔜 Next | Room layouts for every lab, and reconnecting automatically after a restart |
 | 🔜 Next | A Windows installer, and a pilot in a real BINUS lab |
 
@@ -139,12 +141,13 @@ The app keeps the night-sea look of the lighthouse logo. **Amber** is kept for F
 - The **hub** is a small WebSocket server written in Rust. It runs inside the Front assistant's app, so nothing else needs to be installed.
 - The hub sends each student **only their own Flare**. Only assistants receive the queue and the PC numbers.
 - The hub only uses the lab's local network. Nothing goes to the internet.
+- **Logbook:** the hub writes each Flare to `%APPDATA%\id.mercusoar.app\logbook.db` (SQLite) on the hub PC as it happens, so a crash loses nothing. Every hub session is kept apart, because Flare numbers start again at 1. If the file cannot be opened, the hub keeps working without it and the Front assistant's screen says so.
 - **Encryption:** each lab PC's connection to the hub uses TLS 1.3. The hub signs with its own key, saved on the hub PC (`%APPDATA%\id.mercusoar.app\hub-key.der`), so its fingerprint stays the same from session to session. The app opens the connection from Rust, not from the web page, because a web view refuses a certificate made by the hub itself. An assistant never sends the passcode. The app and the hub run SPAKE2 (RFC 9382), a login made for short passwords, mixed with that one TLS session (RFC 9266 channel binding). Each side only learns whether the other knows the same passcode. Someone pretending to be the hub or an assistant gets one guess per login and nothing to try more guesses on later, and every guess counts toward the lockout. The hub proves it knows the passcode first, so an assistant's app refuses a fake hub. The hub accepts unencrypted connections only from its own PC (127.0.0.1), where the traffic never leaves the computer; `npm run demo` uses that.
 - **Checking the hub (fingerprint pinning):** a lab has no certificate authority and students have no passcode, so the lab config carries the hub's fingerprint instead (`hub_fingerprint`, see below). A PC with it checks the hub's key during the TLS handshake and refuses any other hub before it sends anything, even its PC number. This also makes finding the hub automatically safe. A PC **without** `hub_fingerprint` (developer laptops) accepts any hub, so someone who actively intercepts the network (for example by ARP spoofing) could read or change that student's own Flare. Assistants are protected either way, because their login checks the hub.
 - **Finding the hub:** when a student opens Mercusoar, it asks the local network "is there a Mercusoar hub?" (a small UDP broadcast on port **47801**). The hub answers, and the student joins it. Only the hub PC listens for this question, so student PCs need no firewall change.
 - If **more than one** hub answers, Mercusoar does not join automatically. It lists the addresses and asks the student to check with the assistant, because a classmate could run a fake hub. On real lab PCs, set `hub_address` in the lab config: then Mercusoar never searches.
 
-**Tech stack:** [Tauri 2](https://tauri.app) (Rust) · React 19 + TypeScript · Vite · tokio + tokio-tungstenite (WebSocket) · rustls + ring (TLS) · spake2 (assistant login)
+**Tech stack:** [Tauri 2](https://tauri.app) (Rust) · React 19 + TypeScript · Vite · tokio + tokio-tungstenite (WebSocket) · rustls + ring (TLS) · spake2 (assistant login) · rusqlite (SQLite Logbook)
 
 ---
 
@@ -230,6 +233,16 @@ Without a config file, Mercusoar runs in **developer mode** and shows the role p
 
 If the file exists but is invalid, Mercusoar shows an error and does **not** fall back to the role picker, so students can't use a broken file to reach the assistant role.
 
+### Exporting the Logbook (for the trial)
+
+The Logbook lives only on the hub PC (the Front assistant's laptop). After each session:
+
+1. On the Front assistant's screen, click **Export Logbook (CSV)** in the strip at the top.
+2. It saves `Documents\Mercusoar\logbook-YYYY-MM-DD-HHMM.csv` and shows the path. Click **Copy path** to find it.
+3. Open it in Excel or Google Sheets. Each row is one Flare, with one column per field: session start, flare id, PC, task, question, sent, claimed, claimed by, times released, closed, outcome (`open`, `resolved` or `cancelled`), seconds to claim, seconds to resolve, and times shown at the front.
+
+Each export holds **every** session so far, so the newest file is all you need. Flares still `open` were not closed before the hub stopped. Rows from `npm run demo` are simulated, so start the real session after the demo, or remove those rows.
+
 ### Troubleshooting
 
 | Problem | Fix |
@@ -240,6 +253,8 @@ If the file exists but is invalid, Mercusoar shows an error and does **not** fal
 | Student shows "Hub unreachable, retrying…" | The Front assistant hasn't clicked Start yet, the hub address is wrong, or the firewall is blocking the connection. |
 | "Wrong passcode" | Click **Show** on the Front assistant's screen and type the passcode again. After 5 wrong tries that PC is locked out for 10 minutes. |
 | `npm run window`: "localhost refused to connect" | `npm start` isn't running. Start it first. |
+| "Logbook is off" on the Front assistant's screen | The hub could not open `logbook.db` (for example, the folder is read-only). Flares still work but are not recorded. Check the message, fix the folder, and restart the hub. |
+| "There is no Logbook on this PC yet" | Export only works on the PC that hosts the hub. |
 
 ---
 
@@ -258,6 +273,7 @@ app/
 │       ├── client.rs        This window's encrypted connection to the hub (with tests)
 │       ├── secure.rs        TLS setup and the SPAKE2 assistant login (with tests)
 │       ├── discovery.rs     Finding the hub on the network (with tests)
+│       ├── logbook.rs       The Logbook: every Flare in SQLite, CSV export (with tests)
 │       └── lib.rs           Tauri commands and the lab config loader
 └── scripts/demo-students.mjs   Simulated students for demos (test data only)
 ```
@@ -265,10 +281,11 @@ app/
 ## Privacy and honesty notes
 
 - **Anonymous to classmates:** no student ever receives another student's PC number or question.
-- **Minimal data:** a Flare holds only a PC number, an optional question, when it was sent and who claimed it. There are no names, accounts or student IDs, and the queue ends with the session.
-- **Tested:** all 46 automated tests pass (`npm test`), including one that relays the traffic through a recording proxy and checks that no passcode or question can be read from it, and two that put a fake hub in the middle and check that it is refused. The full flow from Flare to claim, resolve and projector has run on a team laptop with simulated students. Finding the hub automatically has been tested on one laptop; a test across two laptops on a phone hotspot is next.
+- **Minimal data:** a Flare holds only a PC number, an optional task number and question, when it was sent and which assistant seat (Front or Back) claimed it. There are no names, accounts or student IDs.
+- **Logbook:** the same fields are kept in the Logbook on the hub PC only, and only that PC can export them. Student PCs keep nothing. The PC number and the question text are in the file, so treat an export like other class records, and remove the question column before sharing it outside the teaching team.
+- **Tested:** all 57 automated tests pass (`npm test`), including one that relays the traffic through a recording proxy and checks that no passcode or question can be read from it, and two that put a fake hub in the middle and check that it is refused. The full flow from Flare to claim, resolve and projector has run on a team laptop with simulated students. Finding the hub automatically has been tested on one laptop; a test across two laptops on a phone hotspot is next.
 - **Simulated data:** `npm run demo` creates fake students. Any demo that uses it is labeled as simulated.
-- **Prototype:** Mercusoar has not been tested with real students in a lab yet. Beam and the Logbook are planned but not built.
+- **Prototype:** Mercusoar has not been tested with real students in a lab yet. The Logbook records and exports Flares; its session summary (FD2) and Beam are planned but not built.
 
 ## AI assistance
 
