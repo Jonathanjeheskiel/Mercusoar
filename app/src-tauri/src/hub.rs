@@ -55,7 +55,7 @@ const MAX_QUESTION_LEN: usize = 200;
 /// Largest text message a client may send. Real messages are well under 1 KB.
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 /// Largest screen frame (one JPEG) a student PC may send during a Beam.
-/// Must match MAX_FRAME_BYTES in beam.rs.
+/// beam.rs keeps every frame under this.
 pub const MAX_FRAME_BYTES: usize = 512 * 1024;
 /// Screen frames per second passed on for one Beam. Extra frames are dropped.
 const MAX_FRAMES_PER_SEC: u32 = 6;
@@ -1158,6 +1158,67 @@ mod tests {
             }
         });
         assert!(closed.await.is_ok());
+    }
+
+    /// A screen frame goes from the student app, through the real hub, to
+    /// the assistant app, only after the student said yes.
+    #[tokio::test]
+    async fn a_beam_frame_reaches_the_assistant_over_the_network() {
+        use crate::client::{self, tests::open_test, Hello, HubEvent};
+        use base64::Engine;
+
+        let (passcode, port) = start_on(0, &HubKey::generate().unwrap(), None).await.unwrap();
+        async fn next(events: &mut mpsc::UnboundedReceiver<HubEvent>) -> HubEvent {
+            tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap()
+        }
+        /// The next message of type `kind`, skipping others.
+        async fn wait_for(events: &mut mpsc::UnboundedReceiver<HubEvent>, kind: &str) -> serde_json::Value {
+            loop {
+                if let HubEvent::Message { text } = next(events).await {
+                    let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if msg["type"] == kind {
+                        return msg;
+                    }
+                }
+            }
+        }
+
+        let (student, mut s_events) = open_test(port, Hello::HelloStudent { pc: 7 });
+        assert_eq!(next(&mut s_events).await, HubEvent::Open);
+        client::send(student, r#"{"type":"flare","question":"blank page"}"#.into());
+        wait_for(&mut s_events, "my_flare").await;
+
+        let (assistant, mut a_events) = open_test(port, Hello::HelloAssistant { name: "Front".into(), passcode });
+        assert_eq!(next(&mut a_events).await, HubEvent::Open);
+        let id = loop {
+            let state = wait_for(&mut a_events, "state").await;
+            if let Some(id) = state["flares"][0]["id"].as_u64() {
+                break id;
+            }
+        };
+        client::send(assistant, json!({ "type": "claim", "id": id }).to_string());
+        client::send(assistant, json!({ "type": "beam_request", "id": id }).to_string());
+        assert_eq!(wait_for(&mut s_events, "beam_ask").await["assistant"], "Front");
+
+        // Before the student says yes, frames go nowhere.
+        assert!(client::send_binary(student, b"too early".to_vec()));
+        client::send(student, r#"{"type":"beam_answer","allow":true}"#.into());
+        assert_eq!(wait_for(&mut a_events, "beam_state").await["state"], "asking");
+        assert_eq!(wait_for(&mut a_events, "beam_state").await["state"], "viewing");
+
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        assert!(client::send_binary(student, jpeg.clone()));
+        let frame = loop {
+            if let HubEvent::Frame { jpeg } = next(&mut a_events).await {
+                break jpeg;
+            }
+        };
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(frame).unwrap(), jpeg);
+
+        // Once the connection is closed, the capture is told to stop.
+        client::close(student);
+        assert!(!client::send_binary(student, jpeg));
+        assert_eq!(wait_for(&mut a_events, "beam_state").await["state"], "ended");
     }
 
     /// Relays the app's connections to the hub through a proxy that records
