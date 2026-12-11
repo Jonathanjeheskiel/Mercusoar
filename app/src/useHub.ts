@@ -5,7 +5,10 @@ import { ClientMessage, Hello, HubMessage } from "./protocol";
 export type ConnectionStatus = "connecting" | "connected" | "disconnected" | "rejected";
 
 /** What the Rust side reports about one connection (HubEvent in client.rs). */
-type HubEvent = { kind: "open" } | { kind: "message"; text: string } | { kind: "closed" };
+type HubEvent =
+  | { kind: "open" }
+  | { kind: "message"; text: string }
+  | { kind: "closed"; reason: string | null }; // reason: why it could not connect
 
 /**
  * Keeps one encrypted connection to the hub open.
@@ -22,6 +25,11 @@ export function useHub(address: string | null, hello: Hello | null, onMessage: (
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   /** Why the hub refused this window, e.g. "Wrong passcode". */
   const [rejectReason, setRejectReason] = useState("");
+  /**
+   * Why the last attempt could not connect, e.g. a fingerprint that does not
+   * match the lab config. Kept while retrying, cleared once connected.
+   */
+  const [problem, setProblem] = useState("");
   /** Id of the open connection, null while there is none. */
   const connectionRef = useRef<number | null>(null);
 
@@ -51,6 +59,7 @@ export function useHub(address: string | null, hello: Hello | null, onMessage: (
           mine.open = true;
           connectionRef.current = mine.id; // null if the id has not arrived yet
           setStatus("connected");
+          setProblem("");
         } else if (event.kind === "message") {
           let msg: HubMessage;
           try {
@@ -66,6 +75,7 @@ export function useHub(address: string | null, hello: Hello | null, onMessage: (
           }
           onMessageRef.current(msg);
         } else {
+          if (event.reason) setProblem(event.reason);
           retryLater();
         }
       };
@@ -76,8 +86,11 @@ export function useHub(address: string | null, hello: Hello | null, onMessage: (
           if (!current()) void invoke("hub_close", { id });
           else if (mine.open) connectionRef.current = id;
         })
-        .catch(() => {
-          if (current()) retryLater(); // e.g. an address that is not IPv4
+        .catch((e) => {
+          // e.g. an address that is not IPv4, or a broken lab config
+          if (!current()) return;
+          setProblem(String(e));
+          retryLater();
         });
     }
 
@@ -101,5 +114,5 @@ export function useHub(address: string | null, hello: Hello | null, onMessage: (
     if (id !== null) void invoke("hub_send", { id, text: JSON.stringify(msg) });
   }
 
-  return { status, send, rejectReason };
+  return { status, send, rejectReason, problem };
 }

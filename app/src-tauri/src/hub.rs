@@ -1116,7 +1116,7 @@ mod tests {
         let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(msg["type"], "auth_error");
         assert!(msg["message"].as_str().unwrap().contains("not the real hub"));
-        assert_eq!(wait(&mut events).await, Some(HubEvent::Closed));
+        assert_eq!(wait(&mut events).await, Some(HubEvent::Closed { reason: None }));
 
         // The fake hub read the login in the clear, but the passcode is not in it.
         let seen = seen.lock().unwrap();
@@ -1131,7 +1131,7 @@ mod tests {
     /// sending anything (not even its PC number).
     #[tokio::test]
     async fn a_pinned_pc_only_talks_to_its_own_hub() {
-        use crate::client::{tests::open_pinned, Hello, HubEvent};
+        use crate::client::{self, tests::open_pinned, Hello, HubEvent};
         use tokio::io::AsyncWriteExt;
 
         let key = HubKey::generate().unwrap();
@@ -1148,7 +1148,8 @@ mod tests {
 
         // A hub with another key (a classmate's copy of Mercusoar): refused.
         let (_, other_port) = start_on(0, &HubKey::generate().unwrap(), None).await.unwrap();
-        assert_eq!(first_event(other_port, pin).await, HubEvent::Closed);
+        let pin_refused = HubEvent::Closed { reason: Some(client::PIN_MISMATCH.to_string()) };
+        assert_eq!(first_event(other_port, pin).await, pin_refused);
         assert_eq!(first_event(other_port, None).await, HubEvent::Open); // unpinned PCs accept it
 
         // A fake hub in the middle with its own key, which forwards
@@ -1169,7 +1170,7 @@ mod tests {
                 }
             }
         });
-        assert_eq!(first_event(fake_port, pin).await, HubEvent::Closed);
+        assert_eq!(first_event(fake_port, pin).await, pin_refused);
         assert!(!got_data.load(std::sync::atomic::Ordering::SeqCst), "a pinned PC sent data to a fake hub");
     }
 

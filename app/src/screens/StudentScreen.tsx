@@ -19,7 +19,7 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
     if (msg.type === "resolved") setJustResolved(true);
   }
 
-  const { status, send, rejectReason } = useHub(hubAddress, { type: "hello_student", pc }, onMessage);
+  const { status, send, rejectReason, problem } = useHub(hubAddress, { type: "hello_student", pc }, onMessage);
   const connected = status === "connected";
 
   // The task number is optional; when typed it must be a lab task.
@@ -48,6 +48,11 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
         </span>
       </header>
 
+      {problem && status !== "connected" && status !== "rejected" && (
+        <p className="banner banner-error" role="alert">
+          Can't connect to the hub: {problem}
+        </p>
+      )}
       {status === "rejected" && (
         <p className="banner banner-error" role="alert">
           {rejectReason || "The hub refused this PC."} Press Exit to start again, or tell the lab assistant.

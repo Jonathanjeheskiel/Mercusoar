@@ -53,7 +53,8 @@ pub enum HubEvent {
     /// One message from the hub (JSON text).
     Message { text: String },
     /// The connection ended or could not be made. Always the last event.
-    Closed,
+    /// `reason` says why it could not be made, in words for the screen.
+    Closed { reason: Option<String> },
 }
 
 type Ws = WebSocketStream<TlsStream<TcpStream>>;
@@ -132,10 +133,15 @@ fn open_at(
                 on_event(HubEvent::Open);
                 on_event(HubEvent::Message { text });
             }
-            Err(e) => eprintln!("hub connection to {addr} failed: {e}"),
+            Err(reason) => {
+                eprintln!("hub connection to {addr} failed: {reason}");
+                open_connections().remove(&id);
+                on_event(HubEvent::Closed { reason: Some(reason) });
+                return;
+            }
         }
         open_connections().remove(&id);
-        on_event(HubEvent::Closed);
+        on_event(HubEvent::Closed { reason: None });
     });
     Ok(id)
 }
@@ -164,12 +170,12 @@ pub fn close_all_of(owner: &str) {
 /// Assistants also log in here, before the page hears "open".
 async fn connect(addr: SocketAddr, hello: Hello, pin: Option<Fingerprint>) -> Result<Connected, String> {
     let work = async {
-        let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let tcp = TcpStream::connect(addr).await.map_err(|e| unreachable_reason(addr, &e))?;
         let _ = tcp.set_nodelay(true);
         let tls = secure::client_tls(pin)?
             .connect(ServerName::IpAddress(addr.ip().into()), tcp)
             .await
-            .map_err(|e| format!("encryption failed: {e}"))?;
+            .map_err(|e| encryption_reason(&e, pin.is_some()))?;
         let binding = secure::binding(tls.get_ref().1)?;
 
         let request = format!("wss://{addr}").into_client_request().map_err(|e| e.to_string())?;
@@ -189,7 +195,38 @@ async fn connect(addr: SocketAddr, hello: Hello, pin: Option<Fingerprint>) -> Re
             Hello::HelloAssistant { name, passcode } => log_in(ws, name, &passcode, &binding).await,
         }
     };
-    timeout(CONNECT_TIMEOUT, work).await.map_err(|_| "timed out".to_string())?
+    timeout(CONNECT_TIMEOUT, work)
+        .await
+        .map_err(|_| format!("The hub at {} did not answer in time. Check the network.", addr.ip()))?
+}
+
+/// Why the hub's PC could not be reached, in words for the screen.
+fn unreachable_reason(addr: SocketAddr, e: &std::io::Error) -> String {
+    let ip = addr.ip();
+    match e.kind() {
+        std::io::ErrorKind::ConnectionRefused => {
+            format!("Nothing answers at {ip}: the hub is not started yet, or this is the wrong address.")
+        }
+        _ => format!("Cannot reach {ip} ({e}). Check that both PCs are on the same network and the firewall allows Mercusoar."),
+    }
+}
+
+/// Shown when the lab config pins a fingerprint and the hub has another key.
+pub const PIN_MISMATCH: &str = "This hub's fingerprint does not match hub_fingerprint in the lab config, so this PC \
+                                will not connect. Either this is not the real hub, or the hub PC got a new key: \
+                                ask the lab assistant to check the fingerprint on the hub's screen.";
+
+/// Why the TLS handshake failed, in words for the screen.
+fn encryption_reason(e: &std::io::Error, pinned: bool) -> String {
+    let bad_cert = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|inner| matches!(inner, rustls::Error::InvalidCertificate(_)));
+    if pinned && bad_cert {
+        PIN_MISMATCH.to_string()
+    } else {
+        format!("Could not set up encryption with the hub ({e}). Both PCs need the same Mercusoar version.")
+    }
 }
 
 /// The assistant login (see `secure.rs`): send our SPAKE2 message, check the
@@ -302,6 +339,7 @@ pub(crate) mod tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let (_, mut events) = open_test(port, Hello::HelloStudent { pc: 5 });
         let first = timeout(Duration::from_secs(5), events.recv()).await.unwrap();
-        assert_eq!(first, Some(HubEvent::Closed));
+        let Some(HubEvent::Closed { reason: Some(reason) }) = first else { panic!("expected a reason, got {first:?}") };
+        assert!(reason.contains("127.0.0.1"), "{reason}");
     }
 }

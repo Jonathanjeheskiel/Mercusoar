@@ -82,7 +82,7 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
     }
   }
 
-  const { status, send, rejectReason } = useHub(
+  const { status, send, rejectReason, problem } = useHub(
     address,
     code ? { type: "hello_assistant", name: seat, passcode: code } : null,
     onMessage,
@@ -117,6 +117,11 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
 
       {hubError && (
         <p className="banner banner-error" role="alert">Could not start the hub: {hubError}</p>
+      )}
+      {problem && status !== "connected" && status !== "rejected" && (
+        <p className="banner banner-error" role="alert">
+          Can't connect to the hub: {problem}
+        </p>
       )}
       {status === "rejected" && (
         <p className="banner banner-error" role="alert">
