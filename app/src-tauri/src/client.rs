@@ -1,0 +1,272 @@
+//! The app's own connection to the hub.
+//!
+//! It lives in Rust, not in the web page, because the connection is
+//! encrypted with the hub's self-signed session certificate (see `secure.rs`),
+//! which a web view's WebSocket would refuse. The page opens a connection
+//! with `hub_open`, sends with `hub_send` and closes with `hub_close`;
+//! everything the hub says comes back as `HubEvent`s, in order.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+
+use crate::secure::Fingerprint;
+use crate::{hub, secure};
+
+/// Time to reach the hub and finish all handshakes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest message accepted from the hub. A full lab's state is about 15 KB.
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Messages from the page waiting to be sent. Clicks are far fewer than this.
+const OUTBOX_SIZE: usize = 64;
+
+/// Who this window is. Sent once, right after connecting.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Hello {
+    HelloStudent { pc: u32 },
+    /// The passcode stays on this PC: it is only used for the SPAKE2 login.
+    HelloAssistant { name: String, passcode: String },
+}
+
+/// What the page hears about one connection.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HubEvent {
+    /// Connected, and the hello was sent.
+    Open,
+    /// One message from the hub (JSON text).
+    Message { text: String },
+    /// The connection ended or could not be made. Always the last event.
+    Closed,
+}
+
+type Ws = WebSocketStream<TlsStream<TcpStream>>;
+
+/// How `connect` ended, when the hub was reached.
+enum Connected {
+    /// Logged in (or a student): pass messages both ways.
+    Ready(Box<Ws>),
+    /// Refused during the login. Holds the `auth_error` message for the page.
+    Refused(String),
+}
+
+/// Shown when the hub cannot prove it knows the passcode. This app cannot
+/// tell a typo from a fake hub, so it names both.
+const NOT_THE_HUB: &str = "Wrong passcode, or this is not the real hub";
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Open connections: id -> where `hub_send` puts messages.
+static OPEN: LazyLock<Mutex<HashMap<u64, mpsc::Sender<String>>>> = LazyLock::new(Default::default);
+
+fn open_connections() -> MutexGuard<'static, HashMap<u64, mpsc::Sender<String>>> {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// "192.168.1.10" or "localhost" -> the hub's socket address.
+fn hub_address(address: &str) -> Result<SocketAddr, String> {
+    let ip = match address.trim() {
+        "localhost" => Ipv4Addr::LOCALHOST,
+        other => other.parse().map_err(|_| format!("\"{other}\" is not an IPv4 address"))?,
+    };
+    Ok(SocketAddr::from((ip, hub::PORT)))
+}
+
+/// Start connecting to the hub at `address` in the background. With `pin`,
+/// only the hub whose key has that fingerprint is accepted.
+/// Returns the connection's id at once; `on_event` reports what happens.
+pub fn open(
+    address: &str,
+    hello: Hello,
+    pin: Option<Fingerprint>,
+    on_event: impl Fn(HubEvent) + Send + Sync + 'static,
+) -> Result<u64, String> {
+    open_at(hub_address(address)?, hello, pin, on_event)
+}
+
+fn open_at(
+    addr: SocketAddr,
+    hello: Hello,
+    pin: Option<Fingerprint>,
+    on_event: impl Fn(HubEvent) + Send + Sync + 'static,
+) -> Result<u64, String> {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel(OUTBOX_SIZE);
+    open_connections().insert(id, tx);
+    tauri::async_runtime::spawn(async move {
+        match connect(addr, hello, pin).await {
+            Ok(Connected::Ready(ws)) => {
+                on_event(HubEvent::Open);
+                pump(*ws, rx, &on_event).await;
+            }
+            Ok(Connected::Refused(text)) => {
+                on_event(HubEvent::Open);
+                on_event(HubEvent::Message { text });
+            }
+            Err(e) => eprintln!("hub connection to {addr} failed: {e}"),
+        }
+        open_connections().remove(&id);
+        on_event(HubEvent::Closed);
+    });
+    Ok(id)
+}
+
+/// Send one message (JSON text) on connection `id`. Dropped if it is not open,
+/// like a WebSocket that is not connected.
+pub fn send(id: u64, text: String) {
+    if let Some(tx) = open_connections().get(&id) {
+        let _ = tx.try_send(text);
+    }
+}
+
+/// Close connection `id`. A `Closed` event follows.
+pub fn close(id: u64) {
+    open_connections().remove(&id);
+}
+
+/// Connect with TLS, open the WebSocket and say who this window is.
+/// Assistants also log in here, before the page hears "open".
+async fn connect(addr: SocketAddr, hello: Hello, pin: Option<Fingerprint>) -> Result<Connected, String> {
+    let work = async {
+        let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let _ = tcp.set_nodelay(true);
+        let tls = secure::client_tls(pin)?
+            .connect(ServerName::IpAddress(addr.ip().into()), tcp)
+            .await
+            .map_err(|e| format!("encryption failed: {e}"))?;
+        let binding = secure::binding(tls.get_ref().1)?;
+
+        let request = format!("wss://{addr}").into_client_request().map_err(|e| e.to_string())?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_MESSAGE_BYTES));
+        let (mut ws, _) = tokio_tungstenite::client_async_with_config(request, tls, Some(config))
+            .await
+            .map_err(|e| e.to_string())?;
+
+        match hello {
+            Hello::HelloStudent { pc } => {
+                let hello = json!({ "type": "hello_student", "pc": pc });
+                ws.send(Message::text(hello.to_string())).await.map_err(|e| e.to_string())?;
+                Ok(Connected::Ready(Box::new(ws)))
+            }
+            Hello::HelloAssistant { name, passcode } => log_in(ws, name, &passcode, &binding).await,
+        }
+    };
+    timeout(CONNECT_TIMEOUT, work).await.map_err(|_| "timed out".to_string())?
+}
+
+/// The assistant login (see `secure.rs`): send our SPAKE2 message, check the
+/// hub's answer proves it knows the passcode, then send our confirmation.
+/// The hub's `auth_ok` arrives later, through `pump`.
+async fn log_in(mut ws: Ws, name: String, passcode: &str, binding: &secure::Binding) -> Result<Connected, String> {
+    let (login, spake) = secure::AssistantLogin::start(passcode, binding);
+    let hello = json!({ "type": "hello_assistant", "name": name, "spake": spake });
+    ws.send(Message::text(hello.to_string())).await.map_err(|e| e.to_string())?;
+    loop {
+        let text = match ws.next().await {
+            Some(Ok(Message::Text(text))) => text.to_string(),
+            Some(Ok(_)) => continue,
+            _ => return Err("the hub closed the connection during login".into()),
+        };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        match msg["type"].as_str() {
+            Some("auth_error") => return Ok(Connected::Refused(text)),
+            Some("auth_challenge") => {
+                let reply = msg["spake"].as_str().unwrap_or_default();
+                let hub_confirm = msg["confirm"].as_str().unwrap_or_default();
+                let Some(confirm) = login.finish(reply, hub_confirm) else {
+                    // Say nothing more to a hub that may be fake; just leave.
+                    let refused = json!({ "type": "auth_error", "message": NOT_THE_HUB });
+                    return Ok(Connected::Refused(refused.to_string()));
+                };
+                let confirm = json!({ "type": "assistant_confirm", "confirm": confirm });
+                ws.send(Message::text(confirm.to_string())).await.map_err(|e| e.to_string())?;
+                return Ok(Connected::Ready(Box::new(ws)));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Pass messages both ways until either side closes.
+async fn pump(mut ws: Ws, mut outbox: mpsc::Receiver<String>, on_event: &(impl Fn(HubEvent) + Sync)) {
+    loop {
+        tokio::select! {
+            out = outbox.recv() => match out {
+                Some(text) => {
+                    if ws.send(Message::text(text)).await.is_err() {
+                        return;
+                    }
+                }
+                None => {
+                    // Closed by the page. Say goodbye, but do not wait long.
+                    let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
+                    return;
+                }
+            },
+            msg = ws.next() => match msg {
+                Some(Ok(Message::Text(text))) => on_event(HubEvent::Message { text: text.to_string() }),
+                Some(Ok(_)) => {}
+                _ => return,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_address_accepts_ipv4_and_localhost_only() {
+        assert_eq!(hub_address("192.168.1.10").unwrap(), "192.168.1.10:47800".parse().unwrap());
+        assert_eq!(hub_address("localhost").unwrap(), "127.0.0.1:47800".parse().unwrap());
+        assert!(hub_address("evil.example").is_err());
+        assert!(hub_address("192.168.1.300").is_err());
+        assert!(hub_address("192.168.001.010").is_err()); // leading zeros
+    }
+
+    /// Open a connection the way the app does, and collect its events.
+    pub(crate) fn open_test(port: u16, hello: Hello) -> (u64, mpsc::UnboundedReceiver<HubEvent>) {
+        open_pinned(port, hello, None)
+    }
+
+    /// Same as `open_test`, for a PC whose lab config pins `pin`.
+    pub(crate) fn open_pinned(
+        port: u16,
+        hello: Hello,
+        pin: Option<Fingerprint>,
+    ) -> (u64, mpsc::UnboundedReceiver<HubEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let id = open_at(addr, hello, pin, move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        (id, rx)
+    }
+
+    #[tokio::test]
+    async fn reports_closed_when_no_hub_runs() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (_, mut events) = open_test(port, Hello::HelloStudent { pc: 5 });
+        let first = timeout(Duration::from_secs(5), events.recv()).await.unwrap();
+        assert_eq!(first, Some(HubEvent::Closed));
+    }
+}

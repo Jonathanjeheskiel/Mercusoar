@@ -109,6 +109,11 @@ textarea {
   font-size: 0.9rem;
 }
 .mono { font-family: Consolas, monospace; letter-spacing: 1px; }
+.hub-fingerprint { flex-basis: 100%; }
+.hub-fingerprint summary { cursor: pointer; color: var(--color-text-muted); width: fit-content; }
+.hub-fingerprint summary:hover { color: var(--color-text); }
+.hub-fingerprint p { margin: var(--space-2) 0 0; }
+.fingerprint { user-select: all; overflow-wrap: anywhere; }
 
 .assistant-layout {
   flex: 1;

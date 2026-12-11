@@ -19,8 +19,10 @@ type Mode = "search" | "quick" | "pick" | "full";
 /** Wait between two searches while no hub answers. One search takes ~1.5 s. */
 const SEARCH_AGAIN_MS = 1500;
 
-// Accepts "localhost" or an IPv4 address like 192.168.1.10
-const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+// Accepts "localhost" or an IPv4 address like 192.168.1.10. No leading zeros:
+// "010" would mean 8 to some programs and 10 to others.
+const OCTET = "(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const IPV4 = new RegExp(`^${OCTET}(\\.${OCTET}){3}$`);
 function isValidAddress(text: string) {
   return text === "localhost" || IPV4.test(text);
 }
@@ -327,7 +329,7 @@ export default function SetupScreen({ onStart, previous }: Props) {
           </fieldset>
         )}
 
-        {role === "student" && pcFromConfig && <p className="fixed-seat">Student Â· PC {pc}</p>}
+        {role === "student" && pcFromConfig && <p className="fixed-seat">Student · PC {pc}</p>}
 
         {role === "student" && !pcFromConfig && (
           <div className="field">
@@ -355,8 +357,8 @@ export default function SetupScreen({ onStart, previous }: Props) {
 
         {role === "assistant" && locked && (
           <p className="fixed-seat">
-            Lab assistant Â· {seat} seat (PC {seat === "Front" ? 1 : 40})
-            {hostHub && " Â· hosts the hub"}
+            Lab assistant · {seat} seat (PC {seat === "Front" ? 1 : 40})
+            {hostHub && " · hosts the hub"}
           </p>
         )}
 
