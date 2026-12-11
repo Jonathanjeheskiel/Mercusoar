@@ -319,8 +319,8 @@ textarea {
 
 /* ===== Beam, student side ===== */
 .beam-consent { border-left: 3px solid var(--color-amber); padding-left: var(--space-4); }
-.beam-actions { display: flex; gap: var(--space-3); }
-.beam-actions > * { flex: 1; }
+.beam-actions { display: flex; gap: var(--space-3); align-self: stretch; }
+.beam-actions > * { flex: 1; white-space: nowrap; }
 /* The whole window while sharing: a small always-on-top bar (beam_bar). */
 .beam-bar {
   min-height: 100vh;
