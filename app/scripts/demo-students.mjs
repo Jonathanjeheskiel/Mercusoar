@@ -12,15 +12,16 @@ const count = Number(process.argv[2] ?? 5);
 const host = "127.0.0.1";
 const PORT = 47800;
 
+// Made-up demo Flares, not trial data: [task number or null, question].
 const QUESTIONS = [
-  "Task 3: my CSS file is not loading",
-  "Why does my flexbox not center the div?",
-  "Error: Cannot read properties of undefined",
-  "How do I link the JavaScript file to the HTML?",
-  "My form submits but the page reloads",
-  "",
-  "Task 5: the image path is broken",
-  "What is the difference between id and class?",
+  [3, "my CSS file is not loading"],
+  [2, "Why does my flexbox not center the div?"],
+  [4, "Error: Cannot read properties of undefined"],
+  [4, "How do I link the JavaScript file to the HTML?"],
+  [null, "My form submits but the page reloads"],
+  [null, ""],
+  [5, "the image path is broken"],
+  [2, "What is the difference between id and class?"],
 ];
 
 // Pick distinct student PCs (2-39) at random.
@@ -36,7 +37,8 @@ pcs.forEach((pc, i) => {
     ws.send(JSON.stringify({ type: "hello_student", pc }));
     // Stagger the Flares so the queue order is visible.
     setTimeout(() => {
-      ws.send(JSON.stringify({ type: "flare", question: QUESTIONS[i % QUESTIONS.length] }));
+      const [task, question] = QUESTIONS[i % QUESTIONS.length];
+      ws.send(JSON.stringify({ type: "flare", question, ...(task !== null && { task }) }));
     }, 1500 * (i + 1));
   };
   ws.onmessage = (e) => {

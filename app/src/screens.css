@@ -114,6 +114,9 @@ textarea {
 .hub-fingerprint summary:hover { color: var(--color-text); }
 .hub-fingerprint p { margin: var(--space-2) 0 0; }
 .fingerprint { user-select: all; overflow-wrap: anywhere; }
+.logbook-strip { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); }
+.export-path { user-select: all; overflow-wrap: anywhere; }
+.task-input { max-width: 8rem; }
 
 .assistant-layout {
   flex: 1;
@@ -208,6 +211,15 @@ textarea {
   color: var(--color-navy);
 }
 .queue-question { margin: 0; overflow-wrap: anywhere; }
+.task-tag {
+  margin: 0;
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 2px var(--space-2);
+  border-radius: 999px;
+  border: 1px solid var(--color-amber);
+  color: var(--color-amber);
+}
 .queue-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .small { font-size: 0.8rem; }
 

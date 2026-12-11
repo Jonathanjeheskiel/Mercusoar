@@ -53,7 +53,8 @@ pub enum HubEvent {
     /// One message from the hub (JSON text).
     Message { text: String },
     /// The connection ended or could not be made. Always the last event.
-    Closed,
+    /// `reason` says why it could not be made, in words for the screen.
+    Closed { reason: Option<String> },
 }
 
 type Ws = WebSocketStream<TlsStream<TcpStream>>;
@@ -71,10 +72,21 @@ enum Connected {
 const NOT_THE_HUB: &str = "Wrong passcode, or this is not the real hub";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-/// Open connections: id -> where `hub_send` puts messages.
-static OPEN: LazyLock<Mutex<HashMap<u64, mpsc::Sender<String>>>> = LazyLock::new(Default::default);
 
-fn open_connections() -> MutexGuard<'static, HashMap<u64, mpsc::Sender<String>>> {
+/// One open connection.
+struct Entry {
+    /// The window (webview label) that opened it. When that window's page
+    /// loads again (F5, Ctrl+R), its connections are closed, because the new
+    /// page cannot reach them and would open its own.
+    owner: String,
+    /// Where `hub_send` puts messages. Dropping it closes the connection.
+    tx: mpsc::Sender<String>,
+}
+
+/// Open connections by id.
+static OPEN: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(Default::default);
+
+fn open_connections() -> MutexGuard<'static, HashMap<u64, Entry>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -87,27 +99,30 @@ fn hub_address(address: &str) -> Result<SocketAddr, String> {
     Ok(SocketAddr::from((ip, hub::PORT)))
 }
 
-/// Start connecting to the hub at `address` in the background. With `pin`,
-/// only the hub whose key has that fingerprint is accepted.
-/// Returns the connection's id at once; `on_event` reports what happens.
+/// Start connecting to the hub at `address` in the background, for the
+/// window `owner`. With `pin`, only the hub whose key has that fingerprint is
+/// accepted. Returns the connection's id at once; `on_event` reports what
+/// happens.
 pub fn open(
     address: &str,
     hello: Hello,
     pin: Option<Fingerprint>,
+    owner: &str,
     on_event: impl Fn(HubEvent) + Send + Sync + 'static,
 ) -> Result<u64, String> {
-    open_at(hub_address(address)?, hello, pin, on_event)
+    open_at(hub_address(address)?, hello, pin, owner, on_event)
 }
 
 fn open_at(
     addr: SocketAddr,
     hello: Hello,
     pin: Option<Fingerprint>,
+    owner: &str,
     on_event: impl Fn(HubEvent) + Send + Sync + 'static,
 ) -> Result<u64, String> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel(OUTBOX_SIZE);
-    open_connections().insert(id, tx);
+    open_connections().insert(id, Entry { owner: owner.to_string(), tx });
     tauri::async_runtime::spawn(async move {
         match connect(addr, hello, pin).await {
             Ok(Connected::Ready(ws)) => {
@@ -118,10 +133,15 @@ fn open_at(
                 on_event(HubEvent::Open);
                 on_event(HubEvent::Message { text });
             }
-            Err(e) => eprintln!("hub connection to {addr} failed: {e}"),
+            Err(reason) => {
+                eprintln!("hub connection to {addr} failed: {reason}");
+                open_connections().remove(&id);
+                on_event(HubEvent::Closed { reason: Some(reason) });
+                return;
+            }
         }
         open_connections().remove(&id);
-        on_event(HubEvent::Closed);
+        on_event(HubEvent::Closed { reason: None });
     });
     Ok(id)
 }
@@ -129,8 +149,8 @@ fn open_at(
 /// Send one message (JSON text) on connection `id`. Dropped if it is not open,
 /// like a WebSocket that is not connected.
 pub fn send(id: u64, text: String) {
-    if let Some(tx) = open_connections().get(&id) {
-        let _ = tx.try_send(text);
+    if let Some(entry) = open_connections().get(&id) {
+        let _ = entry.tx.try_send(text);
     }
 }
 
@@ -139,16 +159,23 @@ pub fn close(id: u64) {
     open_connections().remove(&id);
 }
 
+/// Close every connection that window `owner` opened. Called when its page
+/// loads again, so a reload does not leave a ghost student or assistant on
+/// the hub (holding its PC number and one of the PC's 4 connections).
+pub fn close_all_of(owner: &str) {
+    open_connections().retain(|_, entry| entry.owner != owner);
+}
+
 /// Connect with TLS, open the WebSocket and say who this window is.
 /// Assistants also log in here, before the page hears "open".
 async fn connect(addr: SocketAddr, hello: Hello, pin: Option<Fingerprint>) -> Result<Connected, String> {
     let work = async {
-        let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let tcp = TcpStream::connect(addr).await.map_err(|e| unreachable_reason(addr, &e))?;
         let _ = tcp.set_nodelay(true);
         let tls = secure::client_tls(pin)?
             .connect(ServerName::IpAddress(addr.ip().into()), tcp)
             .await
-            .map_err(|e| format!("encryption failed: {e}"))?;
+            .map_err(|e| encryption_reason(&e, pin.is_some()))?;
         let binding = secure::binding(tls.get_ref().1)?;
 
         let request = format!("wss://{addr}").into_client_request().map_err(|e| e.to_string())?;
@@ -168,7 +195,38 @@ async fn connect(addr: SocketAddr, hello: Hello, pin: Option<Fingerprint>) -> Re
             Hello::HelloAssistant { name, passcode } => log_in(ws, name, &passcode, &binding).await,
         }
     };
-    timeout(CONNECT_TIMEOUT, work).await.map_err(|_| "timed out".to_string())?
+    timeout(CONNECT_TIMEOUT, work)
+        .await
+        .map_err(|_| format!("The hub at {} did not answer in time. Check the network.", addr.ip()))?
+}
+
+/// Why the hub's PC could not be reached, in words for the screen.
+fn unreachable_reason(addr: SocketAddr, e: &std::io::Error) -> String {
+    let ip = addr.ip();
+    match e.kind() {
+        std::io::ErrorKind::ConnectionRefused => {
+            format!("Nothing answers at {ip}: the hub is not started yet, or this is the wrong address.")
+        }
+        _ => format!("Cannot reach {ip} ({e}). Check that both PCs are on the same network and the firewall allows Mercusoar."),
+    }
+}
+
+/// Shown when the lab config pins a fingerprint and the hub has another key.
+pub const PIN_MISMATCH: &str = "This hub's fingerprint does not match hub_fingerprint in the lab config, so this PC \
+                                will not connect. Either this is not the real hub, or the hub PC got a new key: \
+                                ask the lab assistant to check the fingerprint on the hub's screen.";
+
+/// Why the TLS handshake failed, in words for the screen.
+fn encryption_reason(e: &std::io::Error, pinned: bool) -> String {
+    let bad_cert = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|inner| matches!(inner, rustls::Error::InvalidCertificate(_)));
+    if pinned && bad_cert {
+        PIN_MISMATCH.to_string()
+    } else {
+        format!("Could not set up encryption with the hub ({e}). Both PCs need the same Mercusoar version.")
+    }
 }
 
 /// The assistant login (see `secure.rs`): send our SPAKE2 message, check the
@@ -255,7 +313,7 @@ pub(crate) mod tests {
     ) -> (u64, mpsc::UnboundedReceiver<HubEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let id = open_at(addr, hello, pin, move |e| {
+        let id = open_at(addr, hello, pin, "test", move |e| {
             let _ = tx.send(e);
         })
         .unwrap();
@@ -263,10 +321,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_reloaded_window_closes_only_its_own_connections() {
+        // A port that accepts TCP but never answers, so both stay connecting.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap();
+        let hello = || Hello::HelloStudent { pc: 5 };
+        let mine = open_at(addr, hello(), None, "reloaded", |_| {}).unwrap();
+        let other = open_at(addr, hello(), None, "other", |_| {}).unwrap();
+        close_all_of("reloaded");
+        let open = open_connections();
+        assert!(!open.contains_key(&mine));
+        assert!(open.contains_key(&other));
+    }
+
+    #[tokio::test]
     async fn reports_closed_when_no_hub_runs() {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let (_, mut events) = open_test(port, Hello::HelloStudent { pc: 5 });
         let first = timeout(Duration::from_secs(5), events.recv()).await.unwrap();
-        assert_eq!(first, Some(HubEvent::Closed));
+        let Some(HubEvent::Closed { reason: Some(reason) }) = first else { panic!("expected a reason, got {first:?}") };
+        assert!(reason.contains("127.0.0.1"), "{reason}");
     }
 }

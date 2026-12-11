@@ -6,6 +6,8 @@ export type Flare = {
   id: number;
   pc: number;
   question: string;
+  /** The lab task the student is stuck on (1 to 30), if they gave one. */
+  task: number | null;
   created_ms: number;
   claimed_by: string | null;
 };
@@ -13,9 +15,14 @@ export type Flare = {
 /** A student's view of their own Flare. Never contains other students' info. */
 export type MyFlare = {
   question: string;
+  task: number | null;
   position: number;
   claimed_by: string | null;
 };
+
+/** Task numbers a student can pick (logbook::TASKS in Rust). */
+export const FIRST_TASK = 1;
+export const LAST_TASK = 30;
 
 /** Messages the hub sends to us. */
 export type HubMessage =
@@ -36,8 +43,9 @@ export type Hello =
 
 /** Messages we send to the hub. */
 export type ClientMessage =
-  | { type: "flare"; question: string }
+  | { type: "flare"; question: string; task?: number }
   | { type: "cancel" }
   | { type: "claim"; id: number }
   | { type: "release"; id: number }
-  | { type: "resolve"; id: number };
+  | { type: "resolve"; id: number }
+  | { type: "projected"; id: number }; // shown at the front; counted in the Logbook

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import ConnectionBadge from "../components/ConnectionBadge";
 import Logo from "../components/Logo";
-import { HubMessage, MyFlare } from "../protocol";
+import { FIRST_TASK, HubMessage, LAST_TASK, MyFlare } from "../protocol";
 import { useHub } from "../useHub";
 
 const MAX_QUESTION = 200; // same limit as the hub
@@ -12,20 +12,27 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
   const [myFlare, setMyFlare] = useState<MyFlare | null>(null);
   const [justResolved, setJustResolved] = useState(false);
   const [question, setQuestion] = useState("");
+  const [task, setTask] = useState("");
 
   function onMessage(msg: HubMessage) {
     if (msg.type === "my_flare") setMyFlare(msg.flare);
     if (msg.type === "resolved") setJustResolved(true);
   }
 
-  const { status, send, rejectReason } = useHub(hubAddress, { type: "hello_student", pc }, onMessage);
+  const { status, send, rejectReason, problem } = useHub(hubAddress, { type: "hello_student", pc }, onMessage);
   const connected = status === "connected";
+
+  // The task number is optional; when typed it must be a lab task.
+  const taskNumber = Number(task);
+  const taskValid = task === "" || (Number.isInteger(taskNumber) && taskNumber >= FIRST_TASK && taskNumber <= LAST_TASK);
 
   function sendFlare(e: React.FormEvent) {
     e.preventDefault();
-    send({ type: "flare", question: question.trim() });
+    if (!taskValid) return;
+    send({ type: "flare", question: question.trim(), ...(task !== "" && { task: taskNumber }) });
     setJustResolved(false);
     setQuestion("");
+    setTask("");
   }
 
   return (
@@ -41,6 +48,11 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
         </span>
       </header>
 
+      {problem && status !== "connected" && status !== "rejected" && (
+        <p className="banner banner-error" role="alert">
+          Can't connect to the hub: {problem}
+        </p>
+      )}
       {status === "rejected" && (
         <p className="banner banner-error" role="alert">
           {rejectReason || "The hub refused this PC."} Press Exit to start again, or tell the lab assistant.
@@ -66,6 +78,27 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
               <p className="help">
                 A lab assistant will help you. Your classmates won't know who asked.
               </p>
+              <label htmlFor="task" className="field-label">
+                Task number <span className="muted">(optional)</span>
+              </label>
+              <input
+                id="task"
+                className="task-input"
+                type="number"
+                inputMode="numeric"
+                min={FIRST_TASK}
+                max={LAST_TASK}
+                value={task}
+                onChange={(e) => setTask(e.target.value)}
+                placeholder="e.g. 3"
+                aria-invalid={!taskValid}
+                aria-describedby="task-help"
+              />
+              {!taskValid && (
+                <p id="task-help" className="error">
+                  Tasks go from {FIRST_TASK} to {LAST_TASK}. Leave it empty if you are not sure.
+                </p>
+              )}
               <label htmlFor="question" className="field-label">
                 What are you stuck on? <span className="muted">(optional)</span>
               </label>
@@ -75,10 +108,10 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
                 maxLength={MAX_QUESTION}
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
-                placeholder="e.g. Task 3: my CSS file is not loading"
+                placeholder="e.g. my CSS file is not loading"
               />
               <p className="char-count">{question.length}/{MAX_QUESTION}</p>
-              <button type="submit" className="btn-flare" disabled={!connected}>
+              <button type="submit" className="btn-flare" disabled={!connected || !taskValid}>
                 Send a Flare
               </button>
               {!connected && status !== "rejected" && <p className="help">Waiting for the hub connection…</p>}
@@ -107,6 +140,7 @@ function FlareStatus({ flare, onCancel }: { flare: MyFlare; onCancel: () => void
             ? "You're next in line"
             : `You're #${flare.position} in line`}
       </h1>
+      {flare.task !== null && <p className="task-tag">Task {flare.task}</p>}
       {flare.question ? (
         <p className="your-question">“{flare.question}”</p>
       ) : (
