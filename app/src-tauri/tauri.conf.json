@@ -24,7 +24,18 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "msi"],
+    "publisher": "Mercusoar team, BINUS University",
+    "category": "Education",
+    "shortDescription": "Anonymous help requests for university computer labs",
+    "longDescription": "A student sends a Flare; the lab assistants see which PC needs help. Classmates see nothing.",
+    "copyright": "© 2026 Mercusoar team",
+    "homepage": "https://github.com/Jonathanjeheskiel/Mercusoar",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
