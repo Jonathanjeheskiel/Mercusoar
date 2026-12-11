@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import ConnectionBadge from "../components/ConnectionBadge";
 import LabChart from "../components/LabChart";
 import Logo from "../components/Logo";
+import BeamPanel, { BeamView } from "../components/BeamPanel";
 import ProjectorView from "../components/ProjectorView";
 import { Flare, HubMessage } from "../protocol";
 import { Seat } from "../types";
@@ -74,11 +75,19 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
   const [online, setOnline] = useState<number[]>([]);
   const clockOffset = useRef(0); // hub clock minus our clock, for fair wait times
 
+  // Beam: the student screen this assistant asked to see, and its latest frame.
+  const [beam, setBeam] = useState<BeamView | null>(null);
+  const [frame, setFrame] = useState<string | null>(null);
+
   function onMessage(msg: HubMessage) {
     if (msg.type === "state") {
       setFlares(msg.flares);
       setOnline(msg.online);
       clockOffset.current = msg.now_ms - Date.now();
+    }
+    if (msg.type === "beam_state") {
+      setBeam((b) => (b && b.id === msg.id ? { ...b, state: msg.state, reason: msg.reason } : b));
+      if (msg.state !== "viewing") setFrame(null);
     }
   }
 
@@ -86,7 +95,28 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
     address,
     code ? { type: "hello_assistant", name: seat, passcode: code } : null,
     onMessage,
+    setFrame,
   );
+
+  // The hub ends a Beam when this window's connection drops.
+  useEffect(() => {
+    if (status !== "connected") {
+      setBeam((b) =>
+        b && (b.state === "asking" || b.state === "viewing")
+          ? { ...b, state: "ended", reason: "The connection to the hub was lost." }
+          : b,
+      );
+      setFrame(null);
+    }
+  }, [status]);
+
+  const beamActive = beam !== null && (beam.state === "asking" || beam.state === "viewing");
+
+  function startBeam(f: Flare) {
+    setFrame(null);
+    setBeam({ id: f.id, pc: f.pc, task: f.task, state: "asking", reason: null });
+    send({ type: "beam_request", id: f.id });
+  }
 
   // Re-render every second so wait times count up.
   const [, setTick] = useState(0);
@@ -204,6 +234,8 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
                   onClaim={() => send({ type: "claim", id: f.id })}
                   onRelease={() => send({ type: "release", id: f.id })}
                   onResolve={() => send({ type: "resolve", id: f.id })}
+                  canBeam={!beamActive && online.includes(f.pc)}
+                  onBeam={() => startBeam(f)}
                   onProject={() => {
                     send({ type: "projected", id: f.id });
                     setProjected(f.question);
@@ -217,6 +249,19 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
 
       {projected !== null && (
         <ProjectorView question={projected} onClose={() => setProjected(null)} />
+      )}
+      {beam !== null && (
+        <BeamPanel
+          beam={beam}
+          frame={frame}
+          onHint={(text) => send({ type: "beam_hint", id: beam.id, text })}
+          onStop={() => send({ type: "beam_stop", id: beam.id })}
+          onResolve={() => send({ type: "resolve", id: beam.id })}
+          onClose={() => {
+            setBeam(null);
+            setFrame(null);
+          }}
+        />
       )}
     </main>
   );
@@ -238,6 +283,9 @@ type ItemProps = {
   onRelease: () => void;
   onResolve: () => void;
   onProject: () => void;
+  /** False while another Beam is on, or when the PC is offline. */
+  canBeam: boolean;
+  onBeam: () => void;
 };
 
 function QueueItem(p: ItemProps) {
@@ -271,6 +319,14 @@ function QueueItem(p: ItemProps) {
           <>
             <button className="btn-small btn-teal" onClick={p.onResolve}>Resolved</button>
             <button className="btn-small" onClick={p.onRelease}>Release</button>
+            <button
+              className="btn-small"
+              onClick={p.onBeam}
+              disabled={!p.canBeam}
+              title="Ask the student to share their screen with you"
+            >
+              See screen
+            </button>
           </>
         )}
         {other && <span className="muted small">Taken by the {flare.claimed_by} assistant</span>}
