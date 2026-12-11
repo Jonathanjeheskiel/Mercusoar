@@ -26,6 +26,16 @@
 
 ---
 
+## Download
+
+**[Download Mercusoar for Windows](https://github.com/Jonathanjeheskiel/Mercusoar/releases/latest/download/Mercusoar-Setup-x64.exe)** (Windows 10/11, 64-bit)
+
+Run `Mercusoar-Setup-x64.exe`. It installs for your user only, so no admin rights are needed. Every version is on the [Releases page](https://github.com/Jonathanjeheskiel/Mercusoar/releases), with an `.msi` for IT admins and `SHA256SUMS.txt` to check the file.
+
+The installer is not code-signed yet, so Windows SmartScreen may say "Windows protected your PC". Click **More info**, then **Run anyway**.
+
+To try it on one laptop, open Mercusoar twice: the first window as **Lab assistant → Front (PC 1)** hosting the hub, the second as a student. See [Using Mercusoar](#using-mercusoar).
+
 ## The problem
 
 A BINUS computer lab has about 40 PCs and two lab assistants ("Blue Jackets"). One assistant sits at the admin PC at the front (PC 1), the other at the back (PC 40). First- to third-semester Computer Science students spend their practicum sessions here, working through numbered tasks.
@@ -177,6 +187,13 @@ Run these from the `app` folder.
 | `npm run demo` | Adds 5 **simulated** students that send Flares. Use `npm run demo -- 8` for 8 students. Run it **on the laptop that hosts the hub**: any other computer may only be one student PC. |
 | `npm test` | Runs the Rust tests for the hub and the config |
 | `npm run build:exe` | Builds a standalone `src-tauri\target\release\mercusoar.exe` that you can copy to another laptop |
+| `npx tauri build` | Builds the installers in `src-tauri\target\release\bundle\` (`nsis\*.exe` and `msi\*.msi`) |
+
+### Releasing a new version
+
+1. Bump `version` in `app/src-tauri/tauri.conf.json` and `app/package.json`.
+2. Push a matching tag: `git tag v0.2.0` then `git push origin v0.2.0`. Or run the **Release** workflow from the Actions tab.
+3. GitHub Actions runs the tests, builds the installers and publishes the release, including `Mercusoar-Setup-x64.exe` and `SHA256SUMS.txt`.
 
 ---
 
@@ -195,7 +212,7 @@ Run these from the `app` folder.
 
 1. Connect both laptops to the **same network**. A phone hotspot works well. Campus Wi-Fi often blocks laptops from talking to each other.
 2. On **laptop 1**, set the network to **Private** (Settings → Network & internet → Wi-Fi → your network → Network profile type → Private). Then start Mercusoar as the **Front** assistant hosting the hub, and click **Allow** if Windows Firewall asks.
-3. On **laptop 2**, start Mercusoar (`npm start`, or the `.exe` from `npm run build:exe`):
+3. On **laptop 2**, start Mercusoar (the installed app, `npm start`, or the `.exe` from `npm run build:exe`):
    - **Student**: Mercusoar finds laptop 1's hub by itself. Enter the PC number and click **Join**. No IP address to type.
    - **or Lab assistant → Back**: click **Lab assistant, or type the address by hand**. The hub address is filled in if it was found; enter the **passcode** (on laptop 1, click **Show** next to it).
    - Stuck on "Looking for the lab hub…"? Some hotspots block broadcasts. Click the same link and type the **Hub address** shown at the top of laptop 1's window, for example `192.168.43.120`.
