@@ -1,0 +1,98 @@
+# Builds the Windows installers and publishes them as a GitHub Release.
+#
+# How to release:
+#   1. Bump "version" in app/src-tauri/tauri.conf.json (and app/package.json).
+#   2. Either push a tag that matches it (git tag v0.1.0 && git push origin v0.1.0)
+#      or run this workflow by hand from the Actions tab.
+#
+# The release gets the NSIS installer, the MSI, a stable-named copy
+# (Mercusoar-Setup-x64.exe) so the website can always link to
+# releases/latest/download/Mercusoar-Setup-x64.exe, and SHA256SUMS.txt.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: app/src-tauri -> target
+
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Run hub tests
+        working-directory: app
+        run: npm test
+
+      - name: Build and publish release
+        id: tauri
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          tagName: v__VERSION__
+          releaseName: Mercusoar v__VERSION__
+          releaseBody: |
+            Windows 10/11 installer for Mercusoar.
+
+            **Download `Mercusoar-Setup-x64.exe`** and run it. It installs for your user only, no admin rights needed.
+
+            The installer is not code-signed yet, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**. You can check the file against `SHA256SUMS.txt`.
+
+            `.msi` is for IT admins who deploy to lab PCs.
+          releaseDraft: false
+          prerelease: false
+
+      - name: Upload stable-named installer and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = (Get-Content app/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $tag = "v$version"
+          $bundle = "app/src-tauri/target/release/bundle"
+          $exe = Get-ChildItem "$bundle/nsis/*.exe" | Select-Object -First 1
+          $msi = Get-ChildItem "$bundle/msi/*.msi" | Select-Object -First 1
+          if (-not $exe -or -not $msi) { throw "Installer not found in $bundle" }
+
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $exe.FullName out/Mercusoar-Setup-x64.exe
+          Copy-Item $exe.FullName out/
+          Copy-Item $msi.FullName out/
+
+          Push-Location out
+          Get-ChildItem -File | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+          Pop-Location
+
+          gh release upload $tag out/Mercusoar-Setup-x64.exe out/SHA256SUMS.txt --clobber
