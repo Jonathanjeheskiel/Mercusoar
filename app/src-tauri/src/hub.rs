@@ -18,6 +18,11 @@
 //! on the network can read them. Plain WebSockets are only accepted from this
 //! PC itself (127.0.0.1), where the traffic never leaves the computer; the
 //! demo script uses that.
+//!
+//! Beam: the assistant who claimed a Flare can ask to see that student's
+//! screen. Nothing is shown until the student says yes, and either side can
+//! stop it at any time. Screen frames are binary WebSocket messages that the
+//! hub passes on to that one assistant only; they are never stored.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -35,7 +40,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 use crate::logbook::{self, Logbook};
 use crate::secure::{self, Binding, HubKey, HubLogin};
@@ -47,8 +52,15 @@ pub const PORT: u16 = 47800;
 const MAX_QUESTION_LEN: usize = 200;
 
 // ----- Limits, so one misbehaving computer cannot take the hub down -----
-/// Largest message a client may send. Real messages are well under 1 KB.
+/// Largest text message a client may send. Real messages are well under 1 KB.
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
+/// Largest screen frame (one JPEG) a student PC may send during a Beam.
+/// Must match MAX_FRAME_BYTES in beam.rs.
+pub const MAX_FRAME_BYTES: usize = 512 * 1024;
+/// Screen frames per second passed on for one Beam. Extra frames are dropped.
+const MAX_FRAMES_PER_SEC: u32 = 6;
+/// Longest hint an assistant can send during a Beam (characters).
+const MAX_HINT_LEN: usize = 300;
 /// Open connections the hub accepts in total, and from one computer.
 /// The hub PC itself (127.0.0.1) has no per-computer limit, for the demo script.
 const MAX_CONNECTIONS: usize = 200;
@@ -114,6 +126,17 @@ enum ClientMsg {
     /// The question was shown on the projector ("Explain at the front").
     /// Only counted in the Logbook.
     Projected { id: u64 },
+    // Beam. The assistant who claimed Flare `id` asks to see that screen,
+    // and may send short hints while viewing it.
+    BeamRequest { id: u64 },
+    BeamHint { id: u64, text: String },
+    /// The student's answer to `beam_ask`.
+    BeamAnswer { allow: bool },
+    /// Either side ends the Beam. Assistants say which Flare; students need not.
+    BeamStop {
+        #[serde(default)]
+        id: Option<u64>,
+    },
 }
 
 enum Role {
@@ -151,6 +174,21 @@ impl Client {
     }
 }
 
+/// One student's screen being shown to one assistant window.
+struct Beam {
+    flare_id: u64,
+    pc: u32,
+    /// Assistant window that asked. Frames and updates go only here.
+    viewer: u64,
+    seat: String,
+    /// Student window that was asked. Only it may answer and send frames.
+    student: u64,
+    /// False until the student says yes. No frames are passed on before.
+    viewing: bool,
+    /// Start of the current second, and frames passed on in it.
+    frames: (Instant, u32),
+}
+
 struct Hub {
     /// Secret an assistant must send to be treated as an assistant.
     /// Without it a tampered student app sees nothing and controls nothing.
@@ -162,6 +200,8 @@ struct Hub {
     failed_auth: HashMap<IpAddr, (u32, Instant)>,
     /// Open Flares, oldest first. This order IS the fair queue.
     flares: Vec<Flare>,
+    /// Beams being asked for or shown. At most one per PC and per seat.
+    beams: Vec<Beam>,
     /// Record of every Flare on this PC. None if it could not be opened:
     /// the hub works the same without it.
     logbook: Option<Logbook>,
@@ -216,6 +256,7 @@ impl Hub {
             clients: HashMap::new(),
             failed_auth: HashMap::new(),
             flares: Vec::new(),
+            beams: Vec::new(),
             logbook: None,
         }
     }
@@ -322,8 +363,10 @@ impl Hub {
             ClientMsg::Cancel => {
                 if let Some(pc) = self.student_pc(cid) {
                     let now = now_ms();
-                    for f in self.flares.iter().filter(|f| f.pc == pc) {
-                        self.log(|log| log.cancelled(f.id, now));
+                    let ids: Vec<u64> = self.flares.iter().filter(|f| f.pc == pc).map(|f| f.id).collect();
+                    for &id in &ids {
+                        self.log(|log| log.cancelled(id, now));
+                        self.end_beams_of(id, "The student cancelled the Flare.");
                     }
                     self.flares.retain(|f| f.pc != pc);
                 }
@@ -346,6 +389,7 @@ impl Hub {
                 if let Some(f) = self.flares.iter_mut().find(|f| f.id == id && f.claimed_by.as_ref() == Some(&name)) {
                     f.claimed_by = None;
                     self.log(|log| log.released(id));
+                    self.end_beams_of(id, "The Flare was released.");
                 }
             }
             ClientMsg::Resolve { id } => {
@@ -355,6 +399,7 @@ impl Hub {
                 {
                     let pc = self.flares.remove(pos).pc;
                     self.log(|log| log.resolved(id, now_ms()));
+                    self.end_beams_of(id, "The Flare was resolved.");
                     // Tell that student their question was answered.
                     self.send_to_pc(pc, json!({ "type": "resolved" }));
                 }
@@ -364,8 +409,99 @@ impl Hub {
                     self.log(|log| log.projected(id));
                 }
             }
+            ClientMsg::BeamRequest { id } => {
+                let Some(seat) = self.assistant_name(cid) else { return true };
+                match self.beam_target(id, &seat) {
+                    Err(reason) => self.push_to(cid, beam_state(id, "ended", Some(reason))),
+                    Ok((pc, student)) => {
+                        self.push_to(student, json!({ "type": "beam_ask", "assistant": seat }));
+                        self.push_to(cid, beam_state(id, "asking", None));
+                        let frames = (Instant::now(), 0);
+                        self.beams.push(Beam { flare_id: id, pc, viewer: cid, seat, student, viewing: false, frames });
+                    }
+                }
+            }
+            ClientMsg::BeamAnswer { allow } => {
+                let Some(i) = self.beams.iter().position(|b| b.student == cid && !b.viewing) else { return true };
+                if allow {
+                    let b = &mut self.beams[i];
+                    b.viewing = true;
+                    let (viewer, id) = (b.viewer, b.flare_id);
+                    self.push_to(viewer, beam_state(id, "viewing", None));
+                } else {
+                    self.end_beam(i, "declined", "The student said no.");
+                }
+            }
+            ClientMsg::BeamHint { id, text } => {
+                let text: String = text.trim().chars().take(MAX_HINT_LEN).collect();
+                let beam = self.beams.iter().find(|b| b.viewer == cid && b.flare_id == id && b.viewing);
+                if let (Some(b), false) = (beam, text.is_empty()) {
+                    self.push_to(b.student, json!({ "type": "beam_hint", "text": text }));
+                }
+            }
+            ClientMsg::BeamStop { id } => {
+                let mine = |b: &Beam| b.student == cid || (b.viewer == cid && id.is_none_or(|id| id == b.flare_id));
+                if let Some(i) = self.beams.iter().position(mine) {
+                    let reason =
+                        if self.beams[i].student == cid { "The student stopped sharing." } else { "Stopped." };
+                    self.end_beam(i, "ended", reason);
+                }
+            }
         }
         true
+    }
+
+    /// Check that assistant `seat` may Beam Flare `id`. Returns the PC and
+    /// the student window to ask, or why not.
+    fn beam_target(&self, id: u64, seat: &str) -> Result<(u32, u64), &'static str> {
+        let Some(f) = self.flares.iter().find(|f| f.id == id && f.claimed_by.as_deref() == Some(seat)) else {
+            return Err("Take this Flare first.");
+        };
+        if self.beams.iter().any(|b| b.seat == seat) {
+            return Err("You are already looking at another screen. Stop that one first.");
+        }
+        if self.beams.iter().any(|b| b.pc == f.pc) {
+            return Err("Someone is already looking at this screen.");
+        }
+        let student = self.clients.iter().find(|(_, c)| matches!(c.role, Role::Student(p) if p == f.pc));
+        student.map(|(&cid, _)| (f.pc, cid)).ok_or("This PC is offline.")
+    }
+
+    /// End Beam `i` and tell both sides. `state` is what the assistant sees:
+    /// "declined" or "ended".
+    fn end_beam(&mut self, i: usize, state: &str, reason: &str) {
+        let b = self.beams.remove(i);
+        self.push_to(b.student, json!({ "type": "beam_end", "reason": reason }));
+        self.push_to(b.viewer, beam_state(b.flare_id, state, Some(reason)));
+    }
+
+    /// End any Beam of Flare `id` (it was resolved, released or cancelled).
+    fn end_beams_of(&mut self, id: u64, reason: &str) {
+        while let Some(i) = self.beams.iter().position(|b| b.flare_id == id) {
+            self.end_beam(i, "ended", reason);
+        }
+    }
+
+    /// Pass one screen frame from student window `cid` to the assistant
+    /// viewing it. Dropped unless that student said yes to a Beam, and when
+    /// it comes too fast or the assistant's window is behind: frames are only
+    /// a live view, nothing is lost by skipping one.
+    fn forward_frame(&mut self, cid: u64, frame: Bytes) {
+        let Some(b) = self.beams.iter_mut().find(|b| b.student == cid && b.viewing) else { return };
+        if b.frames.0.elapsed() >= Duration::from_secs(1) {
+            b.frames = (Instant::now(), 0);
+        }
+        if b.frames.1 >= MAX_FRAMES_PER_SEC {
+            return;
+        }
+        b.frames.1 += 1;
+        if let Some(viewer) = self.clients.get(&b.viewer) {
+            // Keep half the outbox free for queue updates, so a slow window
+            // is not disconnected because of frames.
+            if viewer.tx.capacity() > OUTBOX_SIZE / 2 {
+                let _ = viewer.tx.try_send(Message::Binary(frame));
+            }
+        }
     }
 
     /// Remove a window. When the last window of an assistant seat closes, its
@@ -373,6 +509,14 @@ impl Hub {
     /// instead of seeing "taken" forever.
     fn disconnect(&mut self, cid: u64) {
         let Some(c) = self.clients.remove(&cid) else { return };
+        while let Some(i) = self.beams.iter().position(|b| b.viewer == cid || b.student == cid) {
+            let reason = if self.beams[i].student == cid {
+                "The student's PC went offline."
+            } else {
+                "The assistant's window closed."
+            };
+            self.end_beam(i, "ended", reason);
+        }
         let Role::Assistant(name) = c.role else { return };
         let still_here = self.clients.values().any(|c| matches!(&c.role, Role::Assistant(n) if *n == name));
         if !still_here {
@@ -455,6 +599,13 @@ impl Hub {
         }
     }
 
+    /// Send one message to one window, if it is still connected.
+    fn push_to(&self, cid: u64, value: serde_json::Value) {
+        if let Some(c) = self.clients.get(&cid) {
+            c.push(value.to_string());
+        }
+    }
+
     fn send_to_pc(&self, pc: u32, value: serde_json::Value) {
         let text = value.to_string();
         for c in self.clients.values() {
@@ -510,6 +661,11 @@ impl Hub {
             self.disconnect(cid);
         }
     }
+}
+
+/// A `beam_state` update for the assistant who asked for a Beam.
+fn beam_state(id: u64, state: &str, reason: Option<&str>) -> serde_json::Value {
+    json!({ "type": "beam_state", "id": id, "state": state, "reason": reason })
 }
 
 /// Start listening on every network interface, signing with `key` and
@@ -649,9 +805,11 @@ async fn handle_connection<S>(
             Err(deny)
         }
     };
+    // Room for one screen frame. Text messages are held to MAX_MESSAGE_BYTES
+    // in the reader loop below.
     let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_MESSAGE_BYTES))
-        .max_frame_size(Some(MAX_MESSAGE_BYTES));
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
     let handshake = tokio_tungstenite::accept_hdr_async_with_config(stream, check_origin, Some(config));
     let Ok(Ok(ws)) = timeout_at(deadline, handshake).await else { return };
     let (mut ws_out, mut ws_in) = ws.split();
@@ -701,7 +859,15 @@ async fn handle_connection<S>(
             break; // flooding; the app reconnects on its own if this was a glitch
         }
 
-        let Message::Text(text) = msg else { continue };
+        let text = match msg {
+            Message::Text(text) if text.len() <= MAX_MESSAGE_BYTES => text,
+            Message::Text(_) => break, // only screen frames may be this big
+            Message::Binary(frame) => {
+                hub.lock().await.forward_frame(cid, frame);
+                continue;
+            }
+            _ => continue,
+        };
         let Ok(parsed) = serde_json::from_str::<ClientMsg>(&text) else { continue };
         let mut h = hub.lock().await;
         let keep_open = h.handle(cid, parsed);
@@ -758,8 +924,10 @@ mod tests {
     /// Everything a window has received so far, as JSON values.
     fn inbox(rx: &mut mpsc::Receiver<Message>) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
-        while let Ok(Message::Text(t)) = rx.try_recv() {
-            out.push(serde_json::from_str(&t).unwrap());
+        while let Ok(msg) = rx.try_recv() {
+            if let Message::Text(t) = msg {
+                out.push(serde_json::from_str(&t).unwrap());
+            }
         }
         out
     }
@@ -1418,5 +1586,210 @@ mod tests {
         hub.handle(front, ClientMsg::Claim { id });
         hub.handle(back, ClientMsg::Claim { id });
         assert_eq!(hub.flares[0].claimed_by.as_deref(), Some("Front"));
+    }
+
+    // ----- Beam -----
+
+    /// Front and Back logged in, student PC 7 with a Flare that Front claimed.
+    struct BeamLab {
+        hub: Hub,
+        front: u64,
+        front_rx: mpsc::Receiver<Message>,
+        back: u64,
+        back_rx: mpsc::Receiver<Message>,
+        student: u64,
+        student_rx: mpsc::Receiver<Message>,
+        id: u64,
+    }
+
+    fn beam_lab() -> BeamLab {
+        let mut hub = hub_with_logbook();
+        let (front, mut front_rx) = connect(&mut hub);
+        let (back, mut back_rx) = connect(&mut hub);
+        let (student, student_rx) = connect_from(&mut hub, "192.168.1.7");
+        assert!(log_in(&mut hub, front, &mut front_rx, "K7Q-4MZ"));
+        assert!(log_in_as(&mut hub, back, &mut back_rx, "Back", "K7Q-4MZ"));
+        hub.handle(student, ClientMsg::HelloStudent { pc: 7 });
+        hub.handle(student, ClientMsg::Flare { question: "my page is blank".into(), task: Some(2) });
+        let id = hub.flares[0].id;
+        hub.handle(front, ClientMsg::Claim { id });
+        let mut lab = BeamLab { hub, front, front_rx, back, back_rx, student, student_rx, id };
+        lab.clear();
+        lab
+    }
+
+    impl BeamLab {
+        fn clear(&mut self) {
+            inbox(&mut self.front_rx);
+            inbox(&mut self.back_rx);
+            inbox(&mut self.student_rx);
+        }
+
+        /// Front asks to Beam PC 7 and the student answers.
+        fn start(&mut self, allow: bool) {
+            self.hub.handle(self.front, ClientMsg::BeamRequest { id: self.id });
+            self.hub.handle(self.student, ClientMsg::BeamAnswer { allow });
+        }
+    }
+
+    /// Messages of one type a window received, ignoring the rest.
+    fn of_type(rx: &mut mpsc::Receiver<Message>, kind: &str) -> Vec<serde_json::Value> {
+        inbox(rx).into_iter().filter(|m| m["type"] == kind).collect()
+    }
+
+    /// Screen frames a window received.
+    fn frames(rx: &mut mpsc::Receiver<Message>) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Message::Binary(b) = msg {
+                out.push(b);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn only_the_assistant_who_took_the_flare_can_beam_it() {
+        let mut lab = beam_lab();
+        let id = lab.id;
+        lab.hub.handle(lab.back, ClientMsg::BeamRequest { id });
+        let refused = of_type(&mut lab.back_rx, "beam_state");
+        assert_eq!(refused[0]["state"], "ended");
+        assert!(refused[0]["reason"].as_str().unwrap().contains("Take this Flare"));
+        // A student cannot ask either, not even for its own screen.
+        lab.hub.handle(lab.student, ClientMsg::BeamRequest { id });
+        assert!(lab.hub.beams.is_empty());
+        assert!(of_type(&mut lab.student_rx, "beam_ask").is_empty());
+
+        lab.hub.handle(lab.front, ClientMsg::BeamRequest { id });
+        assert_eq!(of_type(&mut lab.student_rx, "beam_ask")[0]["assistant"], "Front");
+        assert_eq!(of_type(&mut lab.front_rx, "beam_state")[0]["state"], "asking");
+    }
+
+    #[test]
+    fn no_frames_are_passed_on_before_the_student_says_yes() {
+        let mut lab = beam_lab();
+        lab.hub.handle(lab.front, ClientMsg::BeamRequest { id: lab.id });
+        lab.hub.forward_frame(lab.student, Bytes::from_static(b"jpeg"));
+        assert!(frames(&mut lab.front_rx).is_empty());
+
+        lab.hub.handle(lab.student, ClientMsg::BeamAnswer { allow: true });
+        assert_eq!(of_type(&mut lab.front_rx, "beam_state")[0]["state"], "viewing");
+        lab.hub.forward_frame(lab.student, Bytes::from_static(b"jpeg"));
+        assert_eq!(frames(&mut lab.front_rx), vec![Bytes::from_static(b"jpeg")]);
+        // Only the assistant who asked gets the screen.
+        assert!(frames(&mut lab.back_rx).is_empty());
+    }
+
+    #[test]
+    fn frames_from_anyone_else_are_dropped() {
+        let mut lab = beam_lab();
+        lab.start(true);
+        let (other, _rx) = connect_from(&mut lab.hub, "192.168.1.9");
+        lab.hub.handle(other, ClientMsg::HelloStudent { pc: 9 });
+        for cid in [other, lab.back, lab.front] {
+            lab.hub.forward_frame(cid, Bytes::from_static(b"fake"));
+        }
+        assert!(frames(&mut lab.front_rx).is_empty());
+        assert!(frames(&mut lab.back_rx).is_empty());
+    }
+
+    #[test]
+    fn frames_beyond_the_rate_limit_are_dropped() {
+        let mut lab = beam_lab();
+        lab.start(true);
+        for _ in 0..MAX_FRAMES_PER_SEC * 3 {
+            lab.hub.forward_frame(lab.student, Bytes::from_static(b"jpeg"));
+        }
+        assert_eq!(frames(&mut lab.front_rx).len(), MAX_FRAMES_PER_SEC as usize);
+    }
+
+    #[test]
+    fn a_student_who_says_no_is_not_shown() {
+        let mut lab = beam_lab();
+        lab.start(false);
+        assert!(lab.hub.beams.is_empty());
+        let states: Vec<_> = of_type(&mut lab.front_rx, "beam_state").iter().map(|m| m["state"].clone()).collect();
+        assert_eq!(states, ["asking", "declined"]);
+        lab.hub.forward_frame(lab.student, Bytes::from_static(b"jpeg"));
+        assert!(frames(&mut lab.front_rx).is_empty());
+        // The assistant may ask again later.
+        lab.start(true);
+        assert!(lab.hub.beams[0].viewing);
+    }
+
+    #[test]
+    fn every_way_a_beam_ends_tells_both_sides() {
+        type End = fn(&mut BeamLab);
+        let endings: [(&str, End); 7] = [
+            ("assistant stops", |l| { l.hub.handle(l.front, ClientMsg::BeamStop { id: Some(l.id) }); }),
+            ("student stops", |l| { l.hub.handle(l.student, ClientMsg::BeamStop { id: None }); }),
+            ("resolved", |l| { l.hub.handle(l.front, ClientMsg::Resolve { id: l.id }); }),
+            ("released", |l| { l.hub.handle(l.front, ClientMsg::Release { id: l.id }); }),
+            ("cancelled", |l| { l.hub.handle(l.student, ClientMsg::Cancel); }),
+            ("student leaves", |l| l.hub.disconnect(l.student)),
+            ("assistant leaves", |l| l.hub.disconnect(l.front)),
+        ];
+        for (name, end) in endings {
+            let mut lab = beam_lab();
+            lab.start(true);
+            lab.clear();
+            end(&mut lab);
+            assert!(lab.hub.beams.is_empty(), "{name}: the Beam is still on");
+            if name != "student leaves" {
+                assert_eq!(of_type(&mut lab.student_rx, "beam_end").len(), 1, "{name}: student not told");
+            }
+            if name != "assistant leaves" {
+                let state = of_type(&mut lab.front_rx, "beam_state");
+                assert_eq!(state.len(), 1, "{name}: assistant not told");
+                assert_eq!(state[0]["state"], "ended", "{name}");
+            }
+            lab.hub.forward_frame(lab.student, Bytes::from_static(b"jpeg"));
+            assert!(frames(&mut lab.front_rx).is_empty(), "{name}: frames still pass");
+        }
+    }
+
+    #[test]
+    fn hints_go_only_to_the_student_being_viewed() {
+        let mut lab = beam_lab();
+        let id = lab.id;
+        lab.hub.handle(lab.front, ClientMsg::BeamRequest { id });
+        // Not before the student says yes.
+        lab.hub.handle(lab.front, ClientMsg::BeamHint { id, text: "too early".into() });
+        assert!(of_type(&mut lab.student_rx, "beam_hint").is_empty());
+        lab.hub.handle(lab.student, ClientMsg::BeamAnswer { allow: true });
+
+        lab.hub.handle(lab.back, ClientMsg::BeamHint { id, text: "not mine".into() });
+        lab.hub.handle(lab.front, ClientMsg::BeamHint { id, text: "   ".into() });
+        lab.hub.handle(lab.front, ClientMsg::BeamHint { id, text: format!(" {} ", "x".repeat(1000)) });
+        let hints = of_type(&mut lab.student_rx, "beam_hint");
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["text"].as_str().unwrap().len(), MAX_HINT_LEN);
+    }
+
+    #[test]
+    fn one_beam_per_pc_and_per_assistant() {
+        let mut lab = beam_lab();
+        lab.start(true);
+        // Front takes a second Flare but cannot look at two screens at once.
+        let (s9, _rx) = connect_from(&mut lab.hub, "192.168.1.9");
+        lab.hub.handle(s9, ClientMsg::HelloStudent { pc: 9 });
+        lab.hub.handle(s9, ClientMsg::Flare { question: "".into(), task: None });
+        let second = lab.hub.flares[1].id;
+        lab.hub.handle(lab.front, ClientMsg::Claim { id: second });
+        lab.clear();
+        lab.hub.handle(lab.front, ClientMsg::BeamRequest { id: second });
+        let refused = of_type(&mut lab.front_rx, "beam_state");
+        assert!(refused[0]["reason"].as_str().unwrap().contains("another screen"));
+        assert_eq!(lab.hub.beams.len(), 1);
+    }
+
+    #[test]
+    fn an_offline_pc_cannot_be_beamed() {
+        let mut lab = beam_lab();
+        lab.hub.disconnect(lab.student);
+        lab.hub.handle(lab.front, ClientMsg::BeamRequest { id: lab.id });
+        assert!(of_type(&mut lab.front_rx, "beam_state")[0]["reason"].as_str().unwrap().contains("offline"));
+        assert!(lab.hub.beams.is_empty());
     }
 }
