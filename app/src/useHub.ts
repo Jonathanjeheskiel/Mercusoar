@@ -8,6 +8,7 @@ export type ConnectionStatus = "connecting" | "connected" | "disconnected" | "re
 type HubEvent =
   | { kind: "open" }
   | { kind: "message"; text: string }
+  | { kind: "frame"; jpeg: string } // a Beam screen frame, base64 JPEG (assistants)
   | { kind: "closed"; reason: string | null }; // reason: why it could not connect
 
 /**
@@ -15,13 +16,19 @@ type HubEvent =
  * The connection itself lives in Rust (client.rs), because it uses TLS with
  * the hub's session certificate, which the web view's WebSocket would refuse.
  * - Sends `hello` every time it (re)connects, so the hub knows who we are.
- * - Calls `onMessage` for every message the hub sends.
+ * - Calls `onMessage` for every message the hub sends, and `onFrame` for
+ *   every Beam screen frame (assistants viewing a student's screen).
  * - Reconnects every 2 seconds if the connection drops (e.g. hub restarted),
  *   except after a wrong passcode.
  *
  * Pass `address = null` to wait (e.g. while the hub is still starting).
  */
-export function useHub(address: string | null, hello: Hello | null, onMessage: (msg: HubMessage) => void) {
+export function useHub(
+  address: string | null,
+  hello: Hello | null,
+  onMessage: (msg: HubMessage) => void,
+  onFrame?: (jpeg: string) => void,
+) {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   /** Why the hub refused this window, e.g. "Wrong passcode". */
   const [rejectReason, setRejectReason] = useState("");
@@ -36,6 +43,8 @@ export function useHub(address: string | null, hello: Hello | null, onMessage: (
   // Keep the latest callback without reconnecting when it changes.
   const onMessageRef = useRef(onMessage);
   onMessageRef.current = onMessage;
+  const onFrameRef = useRef(onFrame);
+  onFrameRef.current = onFrame;
 
   const helloText = hello ? JSON.stringify(hello) : null;
 
@@ -74,6 +83,8 @@ export function useHub(address: string | null, hello: Hello | null, onMessage: (
             setRejectReason(msg.message);
           }
           onMessageRef.current(msg);
+        } else if (event.kind === "frame") {
+          onFrameRef.current?.(event.jpeg);
         } else {
           if (event.reason) setProblem(event.reason);
           retryLater();
@@ -114,5 +125,10 @@ export function useHub(address: string | null, hello: Hello | null, onMessage: (
     if (id !== null) void invoke("hub_send", { id, text: JSON.stringify(msg) });
   }
 
-  return { status, send, rejectReason, problem };
+  /** Id of the open connection (for beam_start), or null. */
+  function connectionId() {
+    return connectionRef.current;
+  }
+
+  return { status, send, rejectReason, problem, connectionId };
 }

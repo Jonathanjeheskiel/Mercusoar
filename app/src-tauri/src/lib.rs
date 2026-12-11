@@ -1,3 +1,4 @@
+mod beam;
 mod client;
 mod discovery;
 mod hub;
@@ -136,6 +137,81 @@ fn hub_close(id: u64) {
     client::close(id);
 }
 
+/// Start sending this screen on hub connection `id` (Beam). The student
+/// page calls this only after its student pressed Allow.
+#[tauri::command]
+fn beam_start(id: u64) {
+    beam::start(id);
+}
+
+/// Stop sending this screen.
+#[tauri::command]
+fn beam_stop() {
+    beam::stop();
+}
+
+/// An assistant asked to see this screen: bring the window forward (the
+/// student is probably in their code editor) and flash it in the taskbar.
+#[tauri::command]
+fn beam_attention(window: tauri::Window) {
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+}
+
+/// Where the window was before it became the Beam bar.
+struct BeforeBar {
+    position: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+    maximized: bool,
+}
+static BEFORE_BAR: std::sync::Mutex<Option<BeforeBar>> = std::sync::Mutex::new(None);
+
+/// Size of the Beam bar, in logical pixels.
+const BAR_WIDTH: f64 = 620.0;
+const BAR_HEIGHT: f64 = 190.0;
+
+/// While a Beam is on, the window becomes a small bar at the top of the
+/// screen that stays above other windows, so the student always sees that
+/// their screen is shared and can press Stop. `on: false` puts it back.
+#[tauri::command]
+fn beam_bar(window: tauri::Window, on: bool) -> Result<(), String> {
+    if on { bar_on(&window) } else { bar_off(&window) }.map_err(|e| format!("could not resize the window: {e}"))
+}
+
+fn bar_on(window: &tauri::Window) -> tauri::Result<()> {
+    let mut before = BEFORE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+    if before.is_none() {
+        let maximized = window.is_maximized()?;
+        if maximized {
+            window.unmaximize()?;
+        }
+        *before = Some(BeforeBar { position: window.outer_position()?, size: window.inner_size()?, maximized });
+    }
+    window.set_minimizable(false)?;
+    window.set_always_on_top(true)?;
+    window.set_size(tauri::LogicalSize::new(BAR_WIDTH, BAR_HEIGHT))?;
+    // Top middle of the screen the window is on.
+    if let Some(monitor) = window.current_monitor()? {
+        let width = window.outer_size()?.width as i32;
+        let x = monitor.position().x + (monitor.size().width as i32 - width) / 2;
+        window.set_position(tauri::PhysicalPosition::new(x, monitor.position().y + 8))?;
+    }
+    Ok(())
+}
+
+fn bar_off(window: &tauri::Window) -> tauri::Result<()> {
+    let Some(before) = BEFORE_BAR.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Ok(()) };
+    window.set_always_on_top(false)?;
+    window.set_minimizable(true)?;
+    window.set_size(before.size)?;
+    window.set_position(before.position)?;
+    if before.maximized {
+        window.maximize()?;
+    }
+    Ok(())
+}
+
 /// Lab settings installed by the lab admins, so students cannot pick a role.
 /// File: C:\ProgramData\Mercusoar\config.json
 ///   student PCs: { "role": "student", "pc": 7, "hub_address": "192.168.1.10" }
@@ -214,9 +290,12 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 client::close_all_of(webview.label());
+                // The new page knows nothing of a Beam: end it and restore the window.
+                beam::stop();
+                let _ = bar_off(&webview.window());
             }
         })
-        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook])
+        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook, beam_start, beam_stop, beam_bar, beam_attention])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

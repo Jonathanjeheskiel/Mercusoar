@@ -5,6 +5,7 @@
 //! which a web view's WebSocket would refuse. The page opens a connection
 //! with `hub_open`, sends with `hub_send` and closes with `hub_close`;
 //! everything the hub says comes back as `HubEvent`s, in order.
+//! During a Beam, screen frames travel the same connection as binary messages.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
+use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
@@ -32,7 +34,8 @@ use crate::{hub, secure};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest message accepted from the hub. A full lab's state is about 15 KB.
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
-/// Messages from the page waiting to be sent. Clicks are far fewer than this.
+/// Messages waiting to be sent. Clicks are far fewer than this; screen frames
+/// may only fill half, so a slow network never holds up a click.
 const OUTBOX_SIZE: usize = 64;
 
 /// Who this window is. Sent once, right after connecting.
@@ -52,6 +55,9 @@ pub enum HubEvent {
     Open,
     /// One message from the hub (JSON text).
     Message { text: String },
+    /// One screen frame of the student this assistant is viewing (Beam):
+    /// a JPEG, in base64 so the page can show it as a data: URL.
+    Frame { jpeg: String },
     /// The connection ended or could not be made. Always the last event.
     /// `reason` says why it could not be made, in words for the screen.
     Closed { reason: Option<String> },
@@ -80,7 +86,7 @@ struct Entry {
     /// page cannot reach them and would open its own.
     owner: String,
     /// Where `hub_send` puts messages. Dropping it closes the connection.
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<Message>,
 }
 
 /// Open connections by id.
@@ -150,8 +156,22 @@ fn open_at(
 /// like a WebSocket that is not connected.
 pub fn send(id: u64, text: String) {
     if let Some(entry) = open_connections().get(&id) {
-        let _ = entry.tx.try_send(text);
+        let _ = entry.tx.try_send(Message::text(text));
     }
+}
+
+/// Send one screen frame on connection `id`. Skipped when the network is
+/// behind. False once the connection is closed, so the capture can stop.
+pub fn send_binary(id: u64, frame: Vec<u8>) -> bool {
+    let open = open_connections();
+    let Some(entry) = open.get(&id) else { return false };
+    if entry.tx.is_closed() {
+        return false;
+    }
+    if entry.tx.capacity() > OUTBOX_SIZE / 2 {
+        let _ = entry.tx.try_send(Message::binary(frame));
+    }
+    true
 }
 
 /// Close connection `id`. A `Closed` event follows.
@@ -263,12 +283,12 @@ async fn log_in(mut ws: Ws, name: String, passcode: &str, binding: &secure::Bind
 }
 
 /// Pass messages both ways until either side closes.
-async fn pump(mut ws: Ws, mut outbox: mpsc::Receiver<String>, on_event: &(impl Fn(HubEvent) + Sync)) {
+async fn pump(mut ws: Ws, mut outbox: mpsc::Receiver<Message>, on_event: &(impl Fn(HubEvent) + Sync)) {
     loop {
         tokio::select! {
             out = outbox.recv() => match out {
-                Some(text) => {
-                    if ws.send(Message::text(text)).await.is_err() {
+                Some(msg) => {
+                    if ws.send(msg).await.is_err() {
                         return;
                     }
                 }
@@ -280,6 +300,9 @@ async fn pump(mut ws: Ws, mut outbox: mpsc::Receiver<String>, on_event: &(impl F
             },
             msg = ws.next() => match msg {
                 Some(Ok(Message::Text(text))) => on_event(HubEvent::Message { text: text.to_string() }),
+                Some(Ok(Message::Binary(jpeg))) => {
+                    on_event(HubEvent::Frame { jpeg: base64::engine::general_purpose::STANDARD.encode(jpeg) });
+                }
                 Some(Ok(_)) => {}
                 _ => return,
             },
