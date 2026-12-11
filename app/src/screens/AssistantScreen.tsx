@@ -16,7 +16,9 @@ type Props = {
   onExit: () => void;
 };
 
-type HubInfo = { address: string; passcode: string; fingerprint: string };
+type HubInfo = { address: string; passcode: string; fingerprint: string; logbook_error: string | null };
+/** Result of export_logbook in lib.rs. */
+type LogbookExport = { path: string; flares: number };
 
 export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, onExit }: Props) {
   // When this PC hosts the hub, start it first and use its passcode.
@@ -24,6 +26,31 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
   const [hubError, setHubError] = useState("");
   const [showPasscode, setShowPasscode] = useState(false);
   const [copied, setCopied] = useState(false);
+  // Logbook export (hub PC only)
+  const [exported, setExported] = useState<LogbookExport | null>(null);
+  const [exportError, setExportError] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [pathCopied, setPathCopied] = useState(false);
+
+  function exportLogbook() {
+    setExporting(true);
+    setExportError("");
+    setPathCopied(false);
+    invoke<LogbookExport>("export_logbook")
+      .then(setExported)
+      .catch((e) => {
+        setExported(null);
+        setExportError(String(e));
+      })
+      .finally(() => setExporting(false));
+  }
+
+  function copyPath(path: string) {
+    navigator.clipboard
+      .writeText(path)
+      .then(() => setPathCopied(true))
+      .catch(() => setPathCopied(false)); // the path stays selectable by hand
+  }
 
   function copyFingerprint(text: string) {
     navigator.clipboard
@@ -124,6 +151,26 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
               stays the same as long as this PC keeps its hub key.
             </p>
           </details>
+          <div className="logbook-strip">
+            {hubInfo.logbook_error ? (
+              <span className="error">Logbook is off: {hubInfo.logbook_error}. Flares still work.</span>
+            ) : (
+              <span className="muted">Logbook on: every Flare is recorded on this PC.</span>
+            )}
+            <button className="btn-small" onClick={exportLogbook} disabled={exporting}>
+              {exporting ? "Exporting…" : "Export Logbook (CSV)"}
+            </button>
+            {exported && (
+              <span>
+                Saved {exported.flares} Flare{exported.flares === 1 ? "" : "s"} to{" "}
+                <code className="mono export-path">{exported.path}</code>
+                <button className="btn-link" onClick={() => copyPath(exported.path)}>
+                  {pathCopied ? "Copied" : "Copy path"}
+                </button>
+              </span>
+            )}
+            {exportError && <span className="error">Could not export: {exportError}</span>}
+          </div>
         </div>
       )}
 
@@ -152,7 +199,10 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
                   onClaim={() => send({ type: "claim", id: f.id })}
                   onRelease={() => send({ type: "release", id: f.id })}
                   onResolve={() => send({ type: "resolve", id: f.id })}
-                  onProject={() => setProjected(f.question)}
+                  onProject={() => {
+                    send({ type: "projected", id: f.id });
+                    setProjected(f.question);
+                  }}
                 />
               ))}
             </ol>
@@ -201,6 +251,7 @@ function QueueItem(p: ItemProps) {
       <div className="queue-head">
         <span className="queue-pos">#{p.position}</span>
         <span className="queue-pc">PC {flare.pc}</span>
+        {flare.task !== null && <span className="task-tag">Task {flare.task}</span>}
         <span className="queue-wait" title="Waiting time">{formatWait(p.waitMs)}</span>
         {flare.claimed_by && <span className="queue-claim">{mine ? "You" : flare.claimed_by}</span>}
       </div>
