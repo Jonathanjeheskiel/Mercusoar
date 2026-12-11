@@ -37,7 +37,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::secure::{self, Binding, HubLogin};
+use crate::secure::{self, Binding, HubKey, HubLogin};
 
 /// TCP port the hub listens on. Every PC must use the same port.
 pub const PORT: u16 = 47800;
@@ -464,22 +464,23 @@ impl Hub {
     }
 }
 
-/// Start listening on every network interface. Returns the session passcode
-/// once the port is open, then keeps accepting connections in the background.
-pub async fn start() -> Result<String, String> {
-    start_on(PORT).await.map(|(passcode, _)| passcode)
+/// Start listening on every network interface, signing with `key`. Returns
+/// the session passcode once the port is open, then keeps accepting
+/// connections in the background.
+pub async fn start(key: &HubKey) -> Result<String, String> {
+    start_on(PORT, key).await.map(|(passcode, _)| passcode)
 }
 
 /// Same as `start`, on any port (0 = pick a free one). Returns the passcode
 /// and the port actually used.
-async fn start_on(port: u16) -> Result<(String, u16), String> {
+async fn start_on(port: u16, key: &HubKey) -> Result<(String, u16), String> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .await
         .map_err(|e| format!("could not open port {port}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
     let passcode = new_passcode()?;
-    let tls = secure::hub_tls()?;
+    let tls = secure::hub_tls(key)?;
     let hub: SharedHub = Arc::new(Mutex::new(Hub::new(passcode.clone())));
     let limits = Arc::new(ConnLimits::default());
     tauri::async_runtime::spawn(async move {
@@ -864,7 +865,7 @@ mod tests {
         use tokio_tungstenite::connect_async;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-        let (passcode, port) = start_on(0).await.unwrap();
+        let (passcode, port) = start_on(0, &HubKey::generate().unwrap()).await.unwrap();
         let url = format!("ws://127.0.0.1:{port}");
 
         async fn next_json<S>(ws: &mut S) -> serde_json::Value
@@ -949,7 +950,7 @@ mod tests {
         use crate::client::{self, tests::open_test, Hello, HubEvent};
         use tokio::io::AsyncWriteExt;
 
-        let (passcode, hub_port) = start_on(0).await.unwrap();
+        let (passcode, hub_port) = start_on(0, &HubKey::generate().unwrap()).await.unwrap();
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_port = proxy.local_addr().unwrap().port();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -1021,18 +1022,18 @@ mod tests {
         use rustls::pki_types::ServerName;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (passcode, hub_port) = start_on(0).await.unwrap();
+        let (passcode, hub_port) = start_on(0, &HubKey::generate().unwrap()).await.unwrap();
         let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fake_port = fake.local_addr().unwrap().port();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let record = seen.clone();
         tokio::spawn(async move {
-            let acceptor = secure::hub_tls().unwrap();
+            let acceptor = secure::hub_tls(&HubKey::generate().unwrap()).unwrap();
             while let Ok((app, _)) = fake.accept().await {
                 let app = acceptor.accept(app).await.unwrap();
                 let hub = TcpStream::connect(("127.0.0.1", hub_port)).await.unwrap();
                 let name = ServerName::IpAddress(IpAddr::from([127, 0, 0, 1]).into());
-                let hub = secure::client_tls().unwrap().connect(name, hub).await.unwrap();
+                let hub = secure::client_tls(None).unwrap().connect(name, hub).await.unwrap();
                 let (app_in, app_out) = tokio::io::split(app);
                 let (hub_in, hub_out) = tokio::io::split(hub);
                 tokio::spawn(relay(app_in, hub_out, record.clone()));
@@ -1073,6 +1074,53 @@ mod tests {
         for secret in [passcode.as_str(), &passcode.replace('-', "")] {
             assert!(!seen.windows(secret.len()).any(|w| w == secret.as_bytes()));
         }
+    }
+
+    /// A PC whose lab config pins the hub's fingerprint reaches the real hub,
+    /// but refuses a fake hub in the middle and a hub with another key, before
+    /// sending anything (not even its PC number).
+    #[tokio::test]
+    async fn a_pinned_pc_only_talks_to_its_own_hub() {
+        use crate::client::{tests::open_pinned, Hello, HubEvent};
+        use tokio::io::AsyncWriteExt;
+
+        let key = HubKey::generate().unwrap();
+        let pin = Some(key.fingerprint());
+        let (_, hub_port) = start_on(0, &key).await.unwrap();
+
+        async fn first_event(port: u16, pin: Option<secure::Fingerprint>) -> HubEvent {
+            let (_, mut events) = open_pinned(port, Hello::HelloStudent { pc: 9 }, pin);
+            tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap()
+        }
+
+        // The real hub: connected.
+        assert_eq!(first_event(hub_port, pin).await, HubEvent::Open);
+
+        // A hub with another key (a classmate's copy of Mercusoar): refused.
+        let (_, other_port) = start_on(0, &HubKey::generate().unwrap()).await.unwrap();
+        assert_eq!(first_event(other_port, pin).await, HubEvent::Closed);
+        assert_eq!(first_event(other_port, None).await, HubEvent::Open); // unpinned PCs accept it
+
+        // A fake hub in the middle with its own key, which forwards
+        // everything it can read: refused before any of it is sent.
+        let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake_port = fake.local_addr().unwrap().port();
+        let got_data = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = got_data.clone();
+        tokio::spawn(async move {
+            let acceptor = secure::hub_tls(&HubKey::generate().unwrap()).unwrap();
+            while let Ok((app, _)) = fake.accept().await {
+                if let Ok(mut app) = acceptor.accept(app).await {
+                    let mut buf = [0u8; 64];
+                    if matches!(tokio::io::AsyncReadExt::read(&mut app, &mut buf).await, Ok(1..)) {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let _ = app.shutdown().await;
+                }
+            }
+        });
+        assert_eq!(first_event(fake_port, pin).await, HubEvent::Closed);
+        assert!(!got_data.load(std::sync::atomic::Ordering::SeqCst), "a pinned PC sent data to a fake hub");
     }
 
     #[test]

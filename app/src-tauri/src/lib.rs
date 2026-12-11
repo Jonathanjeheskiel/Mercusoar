@@ -7,10 +7,19 @@ use std::net::{Ipv4Addr, UdpSocket};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
+use tauri::Manager;
 use tokio::sync::Mutex;
 
-/// Passcode of the hub running in this app, if this PC hosts it.
-static HUB_PASSCODE: Mutex<Option<String>> = Mutex::const_new(None);
+/// File in the app's data folder (%APPDATA%\id.mercusoar.app) that holds the
+/// hub's key. Its fingerprint is what lab PCs pin, so keep this file.
+const HUB_KEY_FILE: &str = "hub-key.der";
+
+/// The hub running in this app, if this PC hosts it.
+struct Hosted {
+    passcode: String,
+    fingerprint: String,
+}
+static HUB: Mutex<Option<Hosted>> = Mutex::const_new(None);
 
 #[derive(Serialize)]
 struct HubInfo {
@@ -18,15 +27,20 @@ struct HubInfo {
     address: String,
     /// Session passcode the back assistant must type.
     passcode: String,
+    /// The hub key's fingerprint, for `hub_fingerprint` in the lab config.
+    fingerprint: String,
 }
 
 /// Called by the assistant window that hosts the hub (usually PC 1).
-/// Starts the hub once and returns where it is and its passcode.
+/// Starts the hub once and returns where it is, its passcode and fingerprint.
 #[tauri::command]
-async fn start_hub() -> Result<HubInfo, String> {
-    let mut saved = HUB_PASSCODE.lock().await;
+async fn start_hub(app: tauri::AppHandle) -> Result<HubInfo, String> {
+    let mut saved = HUB.lock().await;
     if saved.is_none() {
-        *saved = Some(hub::start().await?);
+        let dir = app.path().app_data_dir().map_err(|e| format!("no app data folder: {e}"))?;
+        let key = secure::HubKey::load_or_create(&dir.join(HUB_KEY_FILE))?;
+        let passcode = hub::start(&key).await?;
+        *saved = Some(Hosted { passcode, fingerprint: secure::fingerprint_text(&key.fingerprint()) });
         // Let student PCs find this hub without typing its address. If this
         // fails, the hub still works: students can type the address.
         let responder = match discovery::new_hub_id() {
@@ -37,9 +51,11 @@ async fn start_hub() -> Result<HubInfo, String> {
             eprintln!("hub discovery is off: {e}");
         }
     }
+    let hosted = saved.as_ref().ok_or("the hub did not start")?;
     Ok(HubInfo {
         address: format!("{}:{}", local_ip(), hub::PORT),
-        passcode: saved.clone().unwrap_or_default(),
+        passcode: hosted.passcode.clone(),
+        fingerprint: hosted.fingerprint.clone(),
     })
 }
 
@@ -54,9 +70,15 @@ async fn find_hubs() -> Result<Vec<String>, String> {
 
 /// Connect this window to the hub at `address` (IPv4 or "localhost"),
 /// encrypted. Returns the connection id; `events` reports what happens.
+/// If the lab config pins a hub fingerprint, only that hub is accepted. The
+/// pin is read here from the config file, never taken from the page.
 #[tauri::command]
 fn hub_open(address: String, hello: client::Hello, events: Channel<client::HubEvent>) -> Result<u64, String> {
-    client::open(&address, hello, move |event| {
+    let pin = load_config()?
+        .and_then(|config| config.hub_fingerprint)
+        .map(|text| secure::parse_fingerprint(&text).ok_or("hub_fingerprint is not valid"))
+        .transpose()?;
+    client::open(&address, hello, pin, move |event| {
         let _ = events.send(event);
     })
 }
@@ -80,14 +102,17 @@ fn hub_close(id: u64) {
 ///   PC 40:       { "role": "assistant", "seat": "Back", "hub_address": "192.168.1.10" }
 /// "pc" is optional: without it the student types their PC number.
 /// "hub_address" is optional for students: without it the app finds the hub
-/// on the network by itself. With it, the app never searches, which is safer
-/// in a real lab (nobody can pretend to be the hub).
+/// on the network by itself. With it, the app never searches.
+/// "hub_fingerprint" (any PC) is the fingerprint shown on the front
+/// assistant's screen. With it, the app only talks to that hub, so nobody on
+/// the network can pretend to be the hub. Strongly advised on real lab PCs.
 #[derive(Serialize, Deserialize)]
 struct LabConfig {
     role: String,
     seat: Option<String>,
     pc: Option<u32>,
     hub_address: Option<String>,
+    hub_fingerprint: Option<String>,
 }
 
 /// Returns the lab config, or None when there is no file (developer laptops),
@@ -119,6 +144,9 @@ fn parse_config(text: &str) -> Result<LabConfig, String> {
         if address != "localhost" && address.parse::<std::net::Ipv4Addr>().is_err() {
             return Err("\"hub_address\" must be an IPv4 address like 192.168.1.10".into());
         }
+    }
+    if config.hub_fingerprint.as_deref().is_some_and(|fp| secure::parse_fingerprint(fp).is_none()) {
+        return Err("\"hub_fingerprint\" must be the 64-character fingerprint shown on the front assistant's screen".into());
     }
     Ok(config)
 }
@@ -154,6 +182,11 @@ mod tests {
         assert!(parse_config(r#"{"role":"assistant","seat":"Front"}"#).is_ok());
         assert!(parse_config(r#"{"role":"assistant","seat":"Back","hub_address":"192.168.1.10"}"#).is_ok());
         assert!(parse_config(r#"{"role":"student","pc":7,"hub_address":"192.168.1.10"}"#).is_ok());
+        let fp = "3FA9 C10B 0000 1111 2222 3333 4444 5555 6666 7777 8888 9999 AAAA BBBB CCCC DDDD";
+        let pinned = format!(r#"{{"role":"student","hub_address":"192.168.1.10","hub_fingerprint":"{fp}"}}"#);
+        assert!(parse_config(&pinned).is_ok());
+        let pinned = format!(r#"{{"role":"assistant","seat":"Back","hub_fingerprint":"{}"}}"#, fp.to_lowercase());
+        assert!(parse_config(&pinned).is_ok());
     }
 
     #[test]
@@ -168,5 +201,7 @@ mod tests {
         assert!(parse_config(r#"{"role":"student","seat":"Front"}"#).is_err());
         assert!(parse_config(r#"{"role":"student","hub_address":"evil.example/x"}"#).is_err());
         assert!(parse_config(r#"{"role":"student","hub_address":"192.168.1.300"}"#).is_err());
+        assert!(parse_config(r#"{"role":"student","hub_fingerprint":"3FA9 C10B"}"#).is_err());
+        assert!(parse_config(r#"{"role":"student","hub_fingerprint":"not hex at all"}"#).is_err());
     }
 }

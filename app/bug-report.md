@@ -94,7 +94,48 @@ and question.
 ### Still open
 Student PCs have no passcode, so they still cannot tell a fake hub from the
 real one. Pinning the hub's certificate in the lab config fixes that (next
-change).
+change, below).
 
 ### Behaviour change
 The login messages changed again: every PC needs this build.
+
+## Follow-up: student PCs refuse a fake hub (fingerprint pinning)
+
+### What changed
+- **The hub keeps its key.** It used to make a new certificate and key every
+  session. Now the key is saved once in the app's data folder
+  (`%APPDATA%\id.mercusoar.app\hub-key.der`) and reused; each session still
+  gets a fresh certificate for that key. A damaged key file is reported, not
+  silently replaced, because a new key changes the fingerprint everywhere.
+- **Fingerprint:** SHA-256 of the key (its SubjectPublicKeyInfo), shown as 16
+  groups of 4 hex digits under **Hub fingerprint for the lab config** on the
+  front assistant's screen, with a Copy button.
+- **`hub_fingerprint` in the lab config** (any role, optional). With it, the
+  app checks the hub's key during the TLS handshake and refuses any other hub
+  before sending anything, not even its PC number. The hub must still prove
+  it holds the private key, so copying the certificate is not enough.
+- **The pin comes from the config file, read in Rust** (`hub_open` in
+  `lib.rs`), never from the web page, so a tampered page cannot turn it off.
+  A config with an invalid `hub_fingerprint` is rejected, like other bad
+  configs.
+- Without `hub_fingerprint` (developer laptops, `npm run demo`) any hub is
+  accepted, as before.
+
+### Tests
+- Rust tests: **46 pass** (was 42). New: fingerprints read back with
+  spaces, colons or lower case; the fingerprint the hub computes matches the
+  one the app reads from the certificate; the key file is reused and a
+  damaged one is not replaced; config checks for `hub_fingerprint`; and **a
+  pinned PC end to end**: it connects to its own hub, refuses a hub with
+  another key, and refuses a fake hub in the middle without sending it a
+  single byte.
+- Checked that the pinning test fails if the pin check is switched off.
+- `tsc` and `npm run build` pass. The new fingerprint panel was checked in a
+  browser with the Tauri calls mocked (desktop and narrow window, no console
+  errors).
+
+### For the lab admins
+- Back up `hub-key.der` on PC 1. If PC 1 is reset after every session, the
+  file must survive the reset, or every config needs the new fingerprint.
+- A student PC with a wrong `hub_fingerprint` keeps showing "Hub unreachable, retrying…"
+  and retrying; the reason is only printed to the console.

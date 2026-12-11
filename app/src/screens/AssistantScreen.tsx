@@ -16,13 +16,21 @@ type Props = {
   onExit: () => void;
 };
 
-type HubInfo = { address: string; passcode: string };
+type HubInfo = { address: string; passcode: string; fingerprint: string };
 
 export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, onExit }: Props) {
   // When this PC hosts the hub, start it first and use its passcode.
   const [hubInfo, setHubInfo] = useState<HubInfo | null>(null);
   const [hubError, setHubError] = useState("");
   const [showPasscode, setShowPasscode] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  function copyFingerprint(text: string) {
+    navigator.clipboard
+      .writeText(text)
+      .then(() => setCopied(true))
+      .catch(() => setCopied(false)); // the text stays selectable by hand
+  }
 
   useEffect(() => {
     if (!hostHub) return;
@@ -103,6 +111,19 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
             </button>
           </span>
           <span className="muted">Only give the passcode to the other lab assistant.</span>
+          <details className="hub-fingerprint">
+            <summary>Hub fingerprint for the lab config</summary>
+            <p>
+              <code className="mono fingerprint">{hubInfo.fingerprint}</code>
+              <button className="btn-link" onClick={() => copyFingerprint(hubInfo.fingerprint)}>
+                {copied ? "Copied" : "Copy"}
+              </button>
+            </p>
+            <p className="muted">
+              Put this in <code>hub_fingerprint</code> in every lab PC's config, so they only connect to this hub. It
+              stays the same as long as this PC keeps its hub key.
+            </p>
+          </details>
         </div>
       )}
 

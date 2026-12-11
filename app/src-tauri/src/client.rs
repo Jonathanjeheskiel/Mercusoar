@@ -25,6 +25,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+use crate::secure::Fingerprint;
 use crate::{hub, secure};
 
 /// Time to reach the hub and finish all handshakes.
@@ -86,18 +87,29 @@ fn hub_address(address: &str) -> Result<SocketAddr, String> {
     Ok(SocketAddr::from((ip, hub::PORT)))
 }
 
-/// Start connecting to the hub at `address` in the background.
+/// Start connecting to the hub at `address` in the background. With `pin`,
+/// only the hub whose key has that fingerprint is accepted.
 /// Returns the connection's id at once; `on_event` reports what happens.
-pub fn open(address: &str, hello: Hello, on_event: impl Fn(HubEvent) + Send + Sync + 'static) -> Result<u64, String> {
-    open_at(hub_address(address)?, hello, on_event)
+pub fn open(
+    address: &str,
+    hello: Hello,
+    pin: Option<Fingerprint>,
+    on_event: impl Fn(HubEvent) + Send + Sync + 'static,
+) -> Result<u64, String> {
+    open_at(hub_address(address)?, hello, pin, on_event)
 }
 
-fn open_at(addr: SocketAddr, hello: Hello, on_event: impl Fn(HubEvent) + Send + Sync + 'static) -> Result<u64, String> {
+fn open_at(
+    addr: SocketAddr,
+    hello: Hello,
+    pin: Option<Fingerprint>,
+    on_event: impl Fn(HubEvent) + Send + Sync + 'static,
+) -> Result<u64, String> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel(OUTBOX_SIZE);
     open_connections().insert(id, tx);
     tauri::async_runtime::spawn(async move {
-        match connect(addr, hello).await {
+        match connect(addr, hello, pin).await {
             Ok(Connected::Ready(ws)) => {
                 on_event(HubEvent::Open);
                 pump(*ws, rx, &on_event).await;
@@ -129,11 +141,11 @@ pub fn close(id: u64) {
 
 /// Connect with TLS, open the WebSocket and say who this window is.
 /// Assistants also log in here, before the page hears "open".
-async fn connect(addr: SocketAddr, hello: Hello) -> Result<Connected, String> {
+async fn connect(addr: SocketAddr, hello: Hello, pin: Option<Fingerprint>) -> Result<Connected, String> {
     let work = async {
         let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
         let _ = tcp.set_nodelay(true);
-        let tls = secure::client_tls()?
+        let tls = secure::client_tls(pin)?
             .connect(ServerName::IpAddress(addr.ip().into()), tcp)
             .await
             .map_err(|e| format!("encryption failed: {e}"))?;
@@ -232,9 +244,18 @@ pub(crate) mod tests {
 
     /// Open a connection the way the app does, and collect its events.
     pub(crate) fn open_test(port: u16, hello: Hello) -> (u64, mpsc::UnboundedReceiver<HubEvent>) {
+        open_pinned(port, hello, None)
+    }
+
+    /// Same as `open_test`, for a PC whose lab config pins `pin`.
+    pub(crate) fn open_pinned(
+        port: u16,
+        hello: Hello,
+        pin: Option<Fingerprint>,
+    ) -> (u64, mpsc::UnboundedReceiver<HubEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let id = open_at(addr, hello, move |e| {
+        let id = open_at(addr, hello, pin, move |e| {
             let _ = tx.send(e);
         })
         .unwrap();
