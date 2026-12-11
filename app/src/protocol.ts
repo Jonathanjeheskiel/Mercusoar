@@ -1,9 +1,6 @@
 // The "dictionary" of messages between the screens and the hub (hub.rs).
 // Field names must match the Rust side exactly.
 
-/** Port the hub listens on (hub::PORT in Rust). */
-export const HUB_PORT = 47800;
-
 /** One open help request, as assistants see it. */
 export type Flare = {
   id: number;
@@ -28,10 +25,17 @@ export type HubMessage =
   | { type: "auth_ok" }
   | { type: "auth_error"; message: string };
 
+/**
+ * Who this window is. The connection in Rust (client.rs) sends it once after
+ * connecting. For assistants it sends a proof of the passcode, never the
+ * passcode itself.
+ */
+export type Hello =
+  | { type: "hello_student"; pc: number }
+  | { type: "hello_assistant"; name: string; passcode: string };
+
 /** Messages we send to the hub. */
 export type ClientMessage =
-  | { type: "hello_student"; pc: number }
-  | { type: "hello_assistant"; name: string; passcode: string }
   | { type: "flare"; question: string }
   | { type: "cancel" }
   | { type: "claim"; id: number }

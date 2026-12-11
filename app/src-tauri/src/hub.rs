@@ -13,6 +13,11 @@
 //!
 //! Messages are JSON objects with a "type" field. See `ClientMsg` for what clients
 //! can send, and `broadcast()` for what the hub sends back.
+//!
+//! Connections from other PCs must use TLS (see `secure.rs`), so nobody else
+//! on the network can read them. Plain WebSockets are only accepted from this
+//! PC itself (127.0.0.1), where the traffic never leaves the computer; the
+//! demo script uses that.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -22,12 +27,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::time::{timeout_at, Instant as Deadline};
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
+
+use crate::secure::{self, Binding};
 
 /// TCP port the hub listens on. Every PC must use the same port.
 pub const PORT: u16 = 47800;
@@ -42,7 +52,8 @@ const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 /// The hub PC itself (127.0.0.1) has no per-computer limit, for the demo script.
 const MAX_CONNECTIONS: usize = 200;
 const MAX_CONNECTIONS_PER_IP: usize = 4;
-/// Time a new connection gets to finish the WebSocket handshake and say hello.
+/// Time a new connection gets to finish the TLS and WebSocket handshakes,
+/// and then again to say hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages per second one window may send before it is disconnected.
 const MAX_MESSAGES_PER_SEC: u32 = 20;
@@ -58,7 +69,7 @@ const STUDENT_PCS: std::ops::RangeInclusive<u32> = 2..=39;
 /// The 1 s delay per wrong guess alone does not stop guessing, because a
 /// script can open many connections at once.
 const MAX_FAILED_AUTH: u32 = 5;
-/// How long a computer stays locked out after too many wrong passcodes.
+/// How long a computer stays locked out after its last wrong passcode.
 const AUTH_LOCKOUT: Duration = Duration::from_secs(10 * 60);
 
 /// One help request from one student PC.
@@ -81,8 +92,9 @@ struct Flare {
 enum ClientMsg {
     // Sent once right after connecting, to say who this window is.
     HelloStudent { pc: u32 },
-    // Assistants must also send the session passcode shown on the hub PC.
-    HelloAssistant { name: String, passcode: String },
+    // Assistants prove they know the session passcode shown on the hub PC,
+    // without sending it (see `secure::assistant_proof`).
+    HelloAssistant { name: String, proof: String },
     // Student actions
     Flare { question: String },
     Cancel,
@@ -102,6 +114,9 @@ struct Client {
     role: Role,
     /// Address of the computer this window runs on.
     ip: IpAddr,
+    /// TLS channel binding of this connection. None for plain loopback
+    /// connections, which therefore cannot log in as an assistant.
+    binding: Option<Binding>,
     /// Messages pushed here are written to this client's WebSocket.
     tx: mpsc::Sender<Message>,
     /// Dropped together with the client, which tells its connection to close.
@@ -122,7 +137,7 @@ struct Hub {
     next_client_id: u64,
     next_flare_id: u64,
     clients: HashMap<u64, Client>,
-    /// Wrong passcode attempts per computer: (count, time of the first one).
+    /// Wrong passcode attempts per computer: (count, time of the latest one).
     failed_auth: HashMap<IpAddr, (u32, Instant)>,
     /// Open Flares, oldest first. This order IS the fair queue.
     flares: Vec<Flare>,
@@ -135,12 +150,6 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// Compare passcodes the way people type them: ignore case, spaces and the dash,
-/// so "k7q4mz" and "K7Q-4MZ" both match.
-fn normalize_passcode(text: &str) -> String {
-    text.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
 }
 
 /// The two admin seats. Anything else in `hello_assistant` is rejected.
@@ -208,17 +217,21 @@ impl Hub {
                 let Some(c) = self.clients.get_mut(&cid) else { return false };
                 c.role = Role::Student(pc);
             }
-            ClientMsg::HelloAssistant { name, passcode } => {
+            ClientMsg::HelloAssistant { name, proof } => {
                 let Some(c) = self.clients.get(&cid) else { return false };
                 if !matches!(c.role, Role::Unknown) {
                     return true;
                 }
-                let ip = c.ip;
+                let (ip, binding) = (c.ip, c.binding);
+                let Some(binding) = binding else {
+                    self.reject(cid, "Assistants must use an encrypted connection.");
+                    return false;
+                };
                 if self.is_locked_out(ip) {
                     self.reject(cid, "Too many wrong passcodes from this PC. Try again in 10 minutes.");
                     return false;
                 }
-                if !is_valid_seat(&name) || normalize_passcode(&passcode) != normalize_passcode(&self.passcode) {
+                if !is_valid_seat(&name) || !secure::check_assistant_proof(&self.passcode, &binding, &proof) {
                     self.record_failed_auth(ip);
                     self.reject(cid, "Wrong passcode");
                     return false;
@@ -306,9 +319,11 @@ impl Hub {
         }
     }
 
+    /// Wrong guesses are forgotten AUTH_LOCKOUT after the latest one, so a
+    /// locked-out PC waits the full 10 minutes after its last guess.
     fn is_locked_out(&mut self, ip: IpAddr) -> bool {
         match self.failed_auth.get(&ip) {
-            Some(&(_, first)) if first.elapsed() >= AUTH_LOCKOUT => {
+            Some(&(_, latest)) if latest.elapsed() >= AUTH_LOCKOUT => {
                 self.failed_auth.remove(&ip);
                 false
             }
@@ -318,7 +333,9 @@ impl Hub {
     }
 
     fn record_failed_auth(&mut self, ip: IpAddr) {
-        self.failed_auth.entry(ip).or_insert((0, Instant::now())).0 += 1;
+        let entry = self.failed_auth.entry(ip).or_insert((0, Instant::now()));
+        entry.0 += 1;
+        entry.1 = Instant::now();
     }
 
     /// Stops one student from posing as another PC (to read or cancel that
@@ -434,6 +451,7 @@ async fn start_on(port: u16) -> Result<(String, u16), String> {
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
     let passcode = new_passcode()?;
+    let tls = secure::hub_tls()?;
     let hub: SharedHub = Arc::new(Mutex::new(Hub::new(passcode.clone())));
     let limits = Arc::new(ConnLimits::default());
     tauri::async_runtime::spawn(async move {
@@ -442,7 +460,7 @@ async fn start_on(port: u16) -> Result<(String, u16), String> {
                 Ok((stream, addr)) => {
                     // Over the limit: drop the connection right away.
                     let Some(slot) = limits.try_take(addr.ip()) else { continue };
-                    tauri::async_runtime::spawn(handle_connection(stream, addr, hub.clone(), slot));
+                    tauri::async_runtime::spawn(serve(stream, addr, hub.clone(), tls.clone(), slot));
                 }
                 // e.g. out of sockets: back off instead of spinning at 100% CPU.
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -508,9 +526,40 @@ fn origin_allowed(origin: Option<&str>) -> bool {
     cfg!(debug_assertions) && origin.starts_with("http://") && origin.ends_with(":1420")
 }
 
+/// Every TLS connection starts with a handshake record, whose first byte is 22.
+const TLS_HANDSHAKE: u8 = 0x16;
+
+/// Set up encryption for one new connection, then serve it.
+/// Unencrypted connections are only accepted from this PC itself.
+/// `slot` keeps this connection counted until the function returns.
+async fn serve(stream: TcpStream, addr: SocketAddr, hub: SharedHub, tls: TlsAcceptor, slot: ConnSlot) {
+    // One deadline for all handshakes, so a silent connection cannot hold its slot.
+    let deadline = Deadline::now() + HELLO_TIMEOUT;
+    let mut first = [0u8; 1];
+    let Ok(Ok(1)) = timeout_at(deadline, stream.peek(&mut first)).await else { return };
+
+    if first[0] == TLS_HANDSHAKE {
+        let Ok(Ok(stream)) = timeout_at(deadline, tls.accept(stream)).await else { return };
+        let Ok(binding) = secure::binding(stream.get_ref().1) else { return };
+        handle_connection(stream, addr, Some(binding), deadline, hub, slot).await;
+    } else if addr.ip().is_loopback() {
+        handle_connection(stream, addr, None, deadline, hub, slot).await;
+    }
+    // Anything else is a plain connection from another PC: refused.
+}
+
 /// Serve one connected window until it disconnects.
 /// `_slot` keeps this connection counted until the function returns.
-async fn handle_connection(stream: TcpStream, addr: SocketAddr, hub: SharedHub, _slot: ConnSlot) {
+async fn handle_connection<S>(
+    stream: S,
+    addr: SocketAddr,
+    binding: Option<Binding>,
+    deadline: Deadline,
+    hub: SharedHub,
+    _slot: ConnSlot,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let check_origin = |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
         let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
         if origin_allowed(origin) {
@@ -525,7 +574,7 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, hub: SharedHub, 
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
     let handshake = tokio_tungstenite::accept_hdr_async_with_config(stream, check_origin, Some(config));
-    let Ok(Ok(ws)) = tokio::time::timeout(HELLO_TIMEOUT, handshake).await else { return };
+    let Ok(Ok(ws)) = timeout_at(deadline, handshake).await else { return };
     let (mut ws_out, mut ws_in) = ws.split();
 
     // Register the client with a channel we can push messages into.
@@ -535,7 +584,7 @@ async fn handle_connection(stream: TcpStream, addr: SocketAddr, hub: SharedHub, 
         let mut h = hub.lock().await;
         h.next_client_id += 1;
         let cid = h.next_client_id;
-        h.clients.insert(cid, Client { role: Role::Unknown, ip: addr.ip(), tx, _kick: kick });
+        h.clients.insert(cid, Client { role: Role::Unknown, ip: addr.ip(), binding, tx, _kick: kick });
         cid
     };
 
@@ -619,9 +668,13 @@ mod tests {
         let (kick, _) = oneshot::channel();
         hub.next_client_id += 1;
         let cid = hub.next_client_id;
-        hub.clients.insert(cid, Client { role: Role::Unknown, ip: ip.parse().unwrap(), tx, _kick: kick });
+        let binding = Some(TEST_BINDING);
+        hub.clients.insert(cid, Client { role: Role::Unknown, ip: ip.parse().unwrap(), binding, tx, _kick: kick });
         (cid, rx)
     }
+
+    /// Stands in for one TLS session's channel binding.
+    const TEST_BINDING: Binding = [42; secure::BINDING_LEN];
 
     /// Everything a window has received so far, as JSON values.
     fn inbox(rx: &mut mpsc::Receiver<Message>) -> Vec<serde_json::Value> {
@@ -633,7 +686,13 @@ mod tests {
     }
 
     fn assistant_hello(passcode: &str) -> ClientMsg {
-        ClientMsg::HelloAssistant { name: "Front".into(), passcode: passcode.into() }
+        hello_as("Front", passcode)
+    }
+
+    /// What the app sends for an assistant who typed `passcode`.
+    fn hello_as(name: &str, passcode: &str) -> ClientMsg {
+        let proof = secure::assistant_proof(passcode, &TEST_BINDING);
+        ClientMsg::HelloAssistant { name: name.into(), proof }
     }
 
     #[test]
@@ -659,6 +718,22 @@ mod tests {
         // ...but the real assistant on another PC can still log in.
         let (back, _rx) = connect_from(&mut hub, "192.168.1.40");
         assert!(hub.handle(back, assistant_hello("K7Q-4MZ")));
+    }
+
+    #[test]
+    fn lockout_lasts_from_the_last_wrong_guess() {
+        let mut hub = Hub::new("K7Q-4MZ".into());
+        let ip: IpAddr = "192.168.1.20".parse().unwrap();
+        // First wrong guess almost 10 minutes ago, the last one now: the
+        // lockout must count from now, not end a few seconds later.
+        let long_ago = Instant::now() - (AUTH_LOCKOUT - Duration::from_secs(2));
+        hub.failed_auth.insert(ip, (MAX_FAILED_AUTH - 1, long_ago));
+        hub.record_failed_auth(ip);
+        assert!(hub.is_locked_out(ip));
+        assert!(hub.failed_auth[&ip].1.elapsed() < Duration::from_secs(1));
+        // Forgotten once the lockout time has passed since the last guess.
+        hub.failed_auth.insert(ip, (MAX_FAILED_AUTH, Instant::now() - AUTH_LOCKOUT));
+        assert!(!hub.is_locked_out(ip));
     }
 
     #[test]
@@ -757,14 +832,36 @@ mod tests {
             }
         }
 
-        // The assistant logs in (passcode typed without the dash) and sees it.
-        let (mut assistant, _) = connect_async(&url).await.unwrap();
-        let hello = json!({ "type": "hello_assistant", "name": "Back", "passcode": passcode.replace('-', "") });
-        assistant.send(Message::text(hello.to_string())).await.unwrap();
-        assert_eq!(next_json(&mut assistant).await["type"], "auth_ok");
-        let state = next_json(&mut assistant).await;
+        // Without encryption, even the right passcode is refused.
+        let (mut plain, _) = connect_async(&url).await.unwrap();
+        let proof = secure::assistant_proof(&passcode, &[0; secure::BINDING_LEN]);
+        let hello = json!({ "type": "hello_assistant", "name": "Back", "proof": proof });
+        plain.send(Message::text(hello.to_string())).await.unwrap();
+        let refused = next_json(&mut plain).await;
+        assert_eq!(refused["type"], "auth_error");
+        assert!(refused["message"].as_str().unwrap().contains("encrypted"));
+
+        // The assistant app logs in over TLS (passcode typed without the dash) and sees it.
+        use crate::client::{tests::open_test, Hello, HubEvent};
+        async fn next_event(events: &mut mpsc::UnboundedReceiver<HubEvent>) -> serde_json::Value {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap() {
+                Some(HubEvent::Message { text }) => serde_json::from_str(&text).unwrap(),
+                other => panic!("expected a message, got {other:?}"),
+            }
+        }
+        let hello = Hello::HelloAssistant { name: "Back".into(), passcode: passcode.replace('-', "") };
+        let (_, mut assistant) = open_test(port, hello);
+        assert_eq!(assistant.recv().await, Some(HubEvent::Open));
+        assert_eq!(next_event(&mut assistant).await["type"], "auth_ok");
+        let state = next_event(&mut assistant).await;
         assert_eq!(state["flares"][0]["pc"], 5);
         assert_eq!(state["flares"][0]["question"], "Task 3");
+
+        // A wrong passcode over TLS is refused.
+        let hello = Hello::HelloAssistant { name: "Front".into(), passcode: "AAA-AAA".into() };
+        let (_, mut wrong) = open_test(port, hello);
+        assert_eq!(wrong.recv().await, Some(HubEvent::Open));
+        assert_eq!(next_event(&mut wrong).await["type"], "auth_error");
 
         // An oversized message closes the connection.
         let (mut big, _) = connect_async(&url).await.unwrap();
@@ -780,6 +877,76 @@ mod tests {
         assert!(closed.await.is_ok());
     }
 
+    /// Relays the app's connections to the hub through a proxy that records
+    /// every byte, like someone listening on the network, and checks that
+    /// nothing readable gets through.
+    #[tokio::test]
+    async fn nothing_readable_on_the_network() {
+        use crate::client::{self, tests::open_test, Hello, HubEvent};
+        use tokio::io::AsyncWriteExt;
+
+        let (passcode, hub_port) = start_on(0).await.unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((app, _)) = proxy.accept().await {
+                let hub = TcpStream::connect(("127.0.0.1", hub_port)).await.unwrap();
+                let record = record.clone();
+                tokio::spawn(async move {
+                    let (app_in, app_out) = app.into_split();
+                    let (hub_in, hub_out) = hub.into_split();
+                    tokio::join!(tap(app_in, hub_out, record.clone()), tap(hub_in, app_out, record));
+                });
+            }
+        });
+
+        /// Copy one direction, recording the bytes.
+        async fn tap(
+            mut from: tokio::net::tcp::OwnedReadHalf,
+            mut to: tokio::net::tcp::OwnedWriteHalf,
+            record: Arc<std::sync::Mutex<Vec<u8>>>,
+        ) {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = tokio::io::AsyncReadExt::read(&mut from, &mut buf).await.unwrap_or(0);
+                if n == 0 || to.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+                record.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        }
+
+        async fn wait(rx: &mut mpsc::UnboundedReceiver<HubEvent>) -> HubEvent {
+            tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap()
+        }
+
+        let hello = Hello::HelloAssistant { name: "Front".into(), passcode: passcode.clone() };
+        let (_, mut assistant) = open_test(proxy_port, hello);
+        assert_eq!(wait(&mut assistant).await, HubEvent::Open);
+
+        let (student, mut student_events) = open_test(proxy_port, Hello::HelloStudent { pc: 23 });
+        assert_eq!(wait(&mut student_events).await, HubEvent::Open);
+        client::send(student, r#"{"type":"flare","question":"my secret question"}"#.into());
+
+        // The assistant receives the question through the proxy...
+        loop {
+            if let HubEvent::Message { text } = wait(&mut assistant).await {
+                if text.contains("my secret question") {
+                    break;
+                }
+            }
+        }
+        // ...but the proxy saw none of it.
+        let seen = seen.lock().unwrap();
+        let find = |needle: &str| seen.windows(needle.len()).any(|w| w == needle.as_bytes());
+        assert!(seen.len() > 1000, "the proxy should have relayed the traffic");
+        for secret in [passcode.as_str(), &passcode.replace('-', ""), "secret question", "hello_", "flare"] {
+            assert!(!find(secret), "{secret:?} was readable on the network");
+        }
+    }
+
     #[test]
     fn only_the_claiming_assistant_can_release_or_resolve() {
         let mut hub = Hub::new("K7Q-4MZ".into());
@@ -787,7 +954,7 @@ mod tests {
         let (back, _r2) = connect(&mut hub);
         let (s, _r3) = connect(&mut hub);
         hub.handle(front, assistant_hello("K7Q-4MZ"));
-        hub.handle(back, ClientMsg::HelloAssistant { name: "Back".into(), passcode: "K7Q-4MZ".into() });
+        hub.handle(back, hello_as("Back", "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
         hub.handle(s, ClientMsg::Flare { question: "".into() });
         let id = hub.flares[0].id;
@@ -828,7 +995,7 @@ mod tests {
     fn unknown_seat_name_is_rejected() {
         let mut hub = Hub::new("K7Q-4MZ".into());
         let (cid, _rx) = connect(&mut hub);
-        let hello = ClientMsg::HelloAssistant { name: "x".repeat(10_000), passcode: "K7Q-4MZ".into() };
+        let hello = hello_as(&"x".repeat(10_000), "K7Q-4MZ");
         assert!(!hub.handle(cid, hello));
         assert!(hub.assistant_name(cid).is_none());
     }
@@ -946,7 +1113,7 @@ mod tests {
         let (back, _r2) = connect(&mut hub);
         let (s, _r3) = connect(&mut hub);
         hub.handle(front, assistant_hello("K7Q-4MZ"));
-        hub.handle(back, ClientMsg::HelloAssistant { name: "Back".into(), passcode: "K7Q-4MZ".into() });
+        hub.handle(back, hello_as("Back", "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
         hub.handle(s, ClientMsg::Flare { question: "".into() });
         let id = hub.flares[0].id;

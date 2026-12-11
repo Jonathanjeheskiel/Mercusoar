@@ -1,9 +1,12 @@
+mod client;
 mod discovery;
 mod hub;
+mod secure;
 
 use std::net::{Ipv4Addr, UdpSocket};
 
 use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
 use tokio::sync::Mutex;
 
 /// Passcode of the hub running in this app, if this PC hosts it.
@@ -24,10 +27,13 @@ async fn start_hub() -> Result<HubInfo, String> {
     let mut saved = HUB_PASSCODE.lock().await;
     if saved.is_none() {
         *saved = Some(hub::start().await?);
-        // Let student PCs find this hub without typing its address. If the UDP
-        // port is busy, the hub still works: students can type the address.
-        let hub_id = discovery::new_hub_id()?;
-        if let Err(e) = discovery::start_responder(hub_id, discovery::DISCOVERY_PORT).await {
+        // Let student PCs find this hub without typing its address. If this
+        // fails, the hub still works: students can type the address.
+        let responder = match discovery::new_hub_id() {
+            Ok(hub_id) => discovery::start_responder(hub_id, discovery::DISCOVERY_PORT).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = responder {
             eprintln!("hub discovery is off: {e}");
         }
     }
@@ -44,6 +50,27 @@ async fn find_hubs() -> Result<Vec<String>, String> {
     let my_ip = local_ip().parse::<Ipv4Addr>().ok();
     let targets = discovery::targets(discovery::DISCOVERY_PORT, my_ip);
     discovery::find_hubs_on(&targets, discovery::SEARCH_TIME).await
+}
+
+/// Connect this window to the hub at `address` (IPv4 or "localhost"),
+/// encrypted. Returns the connection id; `events` reports what happens.
+#[tauri::command]
+fn hub_open(address: String, hello: client::Hello, events: Channel<client::HubEvent>) -> Result<u64, String> {
+    client::open(&address, hello, move |event| {
+        let _ = events.send(event);
+    })
+}
+
+/// Send one message to the hub on connection `id`.
+#[tauri::command]
+fn hub_send(id: u64, text: String) {
+    client::send(id, text);
+}
+
+/// Close connection `id`.
+#[tauri::command]
+fn hub_close(id: u64) {
+    client::close(id);
 }
 
 /// Lab settings installed by the lab admins, so students cannot pick a role.
@@ -80,6 +107,9 @@ fn parse_config(text: &str) -> Result<LabConfig, String> {
         ("student", _) | ("assistant", Some("Front" | "Back")) => {}
         _ => return Err("role must be \"student\", or \"assistant\" with seat \"Front\" or \"Back\"".into()),
     }
+    if config.role == "student" && config.seat.is_some() {
+        return Err("\"seat\" is only for assistants".into());
+    }
     if let Some(pc) = config.pc {
         if config.role != "student" || !(2..=39).contains(&pc) {
             return Err("\"pc\" is only for students and must be 2 to 39".into());
@@ -109,7 +139,7 @@ fn local_ip() -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs])
+        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -135,6 +165,7 @@ mod tests {
         assert!(parse_config(r#"{"role":"student","pc":1}"#).is_err()); // admin PC
         assert!(parse_config(r#"{"role":"student","pc":40}"#).is_err());
         assert!(parse_config(r#"{"role":"assistant","seat":"Front","pc":7}"#).is_err());
+        assert!(parse_config(r#"{"role":"student","seat":"Front"}"#).is_err());
         assert!(parse_config(r#"{"role":"student","hub_address":"evil.example/x"}"#).is_err());
         assert!(parse_config(r#"{"role":"student","hub_address":"192.168.1.300"}"#).is_err());
     }
