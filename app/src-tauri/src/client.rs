@@ -39,7 +39,7 @@ const OUTBOX_SIZE: usize = 64;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Hello {
     HelloStudent { pc: u32 },
-    /// The passcode stays on this PC: only a proof of it is sent.
+    /// The passcode stays on this PC: it is only used for the SPAKE2 login.
     HelloAssistant { name: String, passcode: String },
 }
 
@@ -56,6 +56,18 @@ pub enum HubEvent {
 }
 
 type Ws = WebSocketStream<TlsStream<TcpStream>>;
+
+/// How `connect` ended, when the hub was reached.
+enum Connected {
+    /// Logged in (or a student): pass messages both ways.
+    Ready(Box<Ws>),
+    /// Refused during the login. Holds the `auth_error` message for the page.
+    Refused(String),
+}
+
+/// Shown when the hub cannot prove it knows the passcode. This app cannot
+/// tell a typo from a fake hub, so it names both.
+const NOT_THE_HUB: &str = "Wrong passcode, or this is not the real hub";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Open connections: id -> where `hub_send` puts messages.
@@ -86,9 +98,13 @@ fn open_at(addr: SocketAddr, hello: Hello, on_event: impl Fn(HubEvent) + Send + 
     open_connections().insert(id, tx);
     tauri::async_runtime::spawn(async move {
         match connect(addr, hello).await {
-            Ok(ws) => {
+            Ok(Connected::Ready(ws)) => {
                 on_event(HubEvent::Open);
-                pump(ws, rx, &on_event).await;
+                pump(*ws, rx, &on_event).await;
+            }
+            Ok(Connected::Refused(text)) => {
+                on_event(HubEvent::Open);
+                on_event(HubEvent::Message { text });
             }
             Err(e) => eprintln!("hub connection to {addr} failed: {e}"),
         }
@@ -111,8 +127,9 @@ pub fn close(id: u64) {
     open_connections().remove(&id);
 }
 
-/// Connect with TLS, open the WebSocket and send the hello.
-async fn connect(addr: SocketAddr, hello: Hello) -> Result<Ws, String> {
+/// Connect with TLS, open the WebSocket and say who this window is.
+/// Assistants also log in here, before the page hears "open".
+async fn connect(addr: SocketAddr, hello: Hello) -> Result<Connected, String> {
     let work = async {
         let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
         let _ = tcp.set_nodelay(true);
@@ -130,18 +147,49 @@ async fn connect(addr: SocketAddr, hello: Hello) -> Result<Ws, String> {
             .await
             .map_err(|e| e.to_string())?;
 
-        let hello = match hello {
-            Hello::HelloStudent { pc } => json!({ "type": "hello_student", "pc": pc }),
-            Hello::HelloAssistant { name, passcode } => json!({
-                "type": "hello_assistant",
-                "name": name,
-                "proof": secure::assistant_proof(&passcode, &binding),
-            }),
-        };
-        ws.send(Message::text(hello.to_string())).await.map_err(|e| e.to_string())?;
-        Ok(ws)
+        match hello {
+            Hello::HelloStudent { pc } => {
+                let hello = json!({ "type": "hello_student", "pc": pc });
+                ws.send(Message::text(hello.to_string())).await.map_err(|e| e.to_string())?;
+                Ok(Connected::Ready(Box::new(ws)))
+            }
+            Hello::HelloAssistant { name, passcode } => log_in(ws, name, &passcode, &binding).await,
+        }
     };
     timeout(CONNECT_TIMEOUT, work).await.map_err(|_| "timed out".to_string())?
+}
+
+/// The assistant login (see `secure.rs`): send our SPAKE2 message, check the
+/// hub's answer proves it knows the passcode, then send our confirmation.
+/// The hub's `auth_ok` arrives later, through `pump`.
+async fn log_in(mut ws: Ws, name: String, passcode: &str, binding: &secure::Binding) -> Result<Connected, String> {
+    let (login, spake) = secure::AssistantLogin::start(passcode, binding);
+    let hello = json!({ "type": "hello_assistant", "name": name, "spake": spake });
+    ws.send(Message::text(hello.to_string())).await.map_err(|e| e.to_string())?;
+    loop {
+        let text = match ws.next().await {
+            Some(Ok(Message::Text(text))) => text.to_string(),
+            Some(Ok(_)) => continue,
+            _ => return Err("the hub closed the connection during login".into()),
+        };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        match msg["type"].as_str() {
+            Some("auth_error") => return Ok(Connected::Refused(text)),
+            Some("auth_challenge") => {
+                let reply = msg["spake"].as_str().unwrap_or_default();
+                let hub_confirm = msg["confirm"].as_str().unwrap_or_default();
+                let Some(confirm) = login.finish(reply, hub_confirm) else {
+                    // Say nothing more to a hub that may be fake; just leave.
+                    let refused = json!({ "type": "auth_error", "message": NOT_THE_HUB });
+                    return Ok(Connected::Refused(refused.to_string()));
+                };
+                let confirm = json!({ "type": "assistant_confirm", "confirm": confirm });
+                ws.send(Message::text(confirm.to_string())).await.map_err(|e| e.to_string())?;
+                return Ok(Connected::Ready(Box::new(ws)));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Pass messages both ways until either side closes.

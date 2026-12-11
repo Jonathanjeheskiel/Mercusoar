@@ -47,3 +47,54 @@ Passive listening, the common case, is fully blocked. The proper fix is to pin t
 ## Files
 - New: `app/src-tauri/src/secure.rs`, `app/src-tauri/src/client.rs`
 - Changed: `hub.rs`, `lib.rs`, `Cargo.toml`, `Cargo.lock`, `tauri.conf.json`, `useHub.ts`, `protocol.ts`, `SetupScreen.tsx`, `demo-students.mjs`, `README.md`
+
+## Follow-up: an assistant login that resists a fake hub
+
+The first version left one real gap: the app accepts any hub certificate, so
+someone who actively intercepts the lab network could pose as the hub, record
+the assistant's HMAC proof and try every 6-character passcode offline. There
+are about 890 million, which a laptop checks in minutes and a GPU in seconds.
+With the passcode they could log in as an assistant and see every PC number
+and question.
+
+### What changed
+- **SPAKE2 replaces the HMAC proof** (`secure.rs`, RustCrypto's `spake2`
+  crate, RFC 9382). Each side only learns whether the other knows the same
+  passcode. A fake hub or fake assistant gets **one guess per login** and
+  nothing it can test more guesses against later.
+- **Still tied to the TLS session.** The channel binding is part of the hub's
+  SPAKE2 identity and of both confirmations, so a login relayed through a
+  second TLS session fails.
+- **The hub proves itself first.** The hub sends its confirmation with its
+  SPAKE2 message (`auth_challenge`). The app checks it before sending its own
+  (`assistant_confirm`), so an assistant never stays connected to a fake hub.
+  The app then shows "Wrong passcode, or this is not the real hub".
+- **Every login counts toward the lockout until it is confirmed**, because the
+  hub's answer tells whoever started it whether their one guess was right.
+  A login that is never finished still uses up a guess.
+- A window halfway through logging in sees nothing and controls nothing.
+
+### Login messages
+1. App -> hub: `{"type":"hello_assistant","name":"Back","spake":"<hex>"}`
+2. Hub -> app: `{"type":"auth_challenge","spake":"<hex>","confirm":"<hex>"}`
+3. App -> hub: `{"type":"assistant_confirm","confirm":"<hex>"}`
+4. Hub -> app: `{"type":"auth_ok"}`
+
+### Tests
+- Rust tests: **42 pass** (was 36). New: right passcode however typed, wrong
+  passcode fails on both sides, a login relayed through another session
+  fails, junk messages refused, an unfinished login counts as a wrong guess,
+  a confirmation without a login is ignored, and **a real fake hub in the
+  middle** (its own TLS certificate, relaying to the real hub) is refused by
+  the app and never sees the passcode.
+- Checked that the two relay tests fail if the channel binding is left out.
+- `tsc`, `npm run build`, `cargo build` pass. Clippy shows only the 5 older
+  warnings.
+
+### Still open
+Student PCs have no passcode, so they still cannot tell a fake hub from the
+real one. Pinning the hub's certificate in the lab config fixes that (next
+change).
+
+### Behaviour change
+The login messages changed again: every PC needs this build.

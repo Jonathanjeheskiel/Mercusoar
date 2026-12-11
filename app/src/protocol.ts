@@ -26,9 +26,9 @@ export type HubMessage =
   | { type: "auth_error"; message: string };
 
 /**
- * Who this window is. The connection in Rust (client.rs) sends it once after
- * connecting. For assistants it sends a proof of the passcode, never the
- * passcode itself.
+ * Who this window is. The connection in Rust (client.rs) uses it once after
+ * connecting. For assistants it runs a SPAKE2 login with the passcode; the
+ * passcode itself never leaves this PC.
  */
 export type Hello =
   | { type: "hello_student"; pc: number }

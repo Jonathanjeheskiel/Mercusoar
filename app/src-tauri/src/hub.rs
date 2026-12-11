@@ -37,7 +37,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::secure::{self, Binding};
+use crate::secure::{self, Binding, HubLogin};
 
 /// TCP port the hub listens on. Every PC must use the same port.
 pub const PORT: u16 = 47800;
@@ -93,8 +93,10 @@ enum ClientMsg {
     // Sent once right after connecting, to say who this window is.
     HelloStudent { pc: u32 },
     // Assistants prove they know the session passcode shown on the hub PC,
-    // without sending it (see `secure::assistant_proof`).
-    HelloAssistant { name: String, proof: String },
+    // without sending it: a SPAKE2 login (see `secure.rs`). The hub answers
+    // with `auth_challenge`, and the assistant finishes with `assistant_confirm`.
+    HelloAssistant { name: String, spake: String },
+    AssistantConfirm { confirm: String },
     // Student actions
     Flare { question: String },
     Cancel,
@@ -106,8 +108,17 @@ enum ClientMsg {
 
 enum Role {
     Unknown,
+    /// Sent `hello_assistant`; waiting for its confirmation. Sees nothing yet.
+    LoggingIn(String, Box<HubLogin>),
     Student(u32),
     Assistant(String),
+}
+
+impl Role {
+    /// Has this window finished saying who it is?
+    fn is_known(&self) -> bool {
+        matches!(self, Role::Student(_) | Role::Assistant(_))
+    }
 }
 
 struct Client {
@@ -217,7 +228,7 @@ impl Hub {
                 let Some(c) = self.clients.get_mut(&cid) else { return false };
                 c.role = Role::Student(pc);
             }
-            ClientMsg::HelloAssistant { name, proof } => {
+            ClientMsg::HelloAssistant { name, spake } => {
                 let Some(c) = self.clients.get(&cid) else { return false };
                 if !matches!(c.role, Role::Unknown) {
                     return true;
@@ -231,15 +242,32 @@ impl Hub {
                     self.reject(cid, "Too many wrong passcodes from this PC. Try again in 10 minutes.");
                     return false;
                 }
-                if !is_valid_seat(&name) || !secure::check_assistant_proof(&self.passcode, &binding, &proof) {
-                    self.record_failed_auth(ip);
+                // Every login counts as a wrong guess until it is confirmed:
+                // whoever started it learns from our answer whether their one
+                // guess was right, even if they never send a confirmation.
+                self.record_failed_auth(ip);
+                let answer = HubLogin::answer(&self.passcode, &binding, &spake).filter(|_| is_valid_seat(&name));
+                let Some((login, reply, confirm)) = answer else {
+                    self.reject(cid, "Wrong passcode");
+                    return false;
+                };
+                let Some(c) = self.clients.get_mut(&cid) else { return false };
+                c.role = Role::LoggingIn(name, Box::new(login));
+                c.push(json!({ "type": "auth_challenge", "spake": reply, "confirm": confirm }).to_string());
+            }
+            ClientMsg::AssistantConfirm { confirm } => {
+                let Some(c) = self.clients.get_mut(&cid) else { return false };
+                let Role::LoggingIn(_, login) = &c.role else { return true };
+                if !login.check(&confirm) {
+                    // Already counted as a wrong guess in hello_assistant.
                     self.reject(cid, "Wrong passcode");
                     return false;
                 }
-                self.failed_auth.remove(&ip);
-                let Some(c) = self.clients.get_mut(&cid) else { return false };
+                let Role::LoggingIn(name, _) = std::mem::replace(&mut c.role, Role::Unknown) else { return false };
                 c.role = Role::Assistant(name);
                 c.push(json!({ "type": "auth_ok" }).to_string());
+                let ip = c.ip;
+                self.failed_auth.remove(&ip);
             }
             ClientMsg::Flare { question } => {
                 let Some(pc) = self.student_pc(cid) else { return true };
@@ -424,7 +452,7 @@ impl Hub {
                     let view = json!({ "type": "my_flare", "flare": mine });
                     c.push(view.to_string())
                 }
-                Role::Unknown => true,
+                Role::Unknown | Role::LoggingIn(..) => true,
             };
             if !sent {
                 stuck.push(cid);
@@ -626,7 +654,7 @@ async fn handle_connection<S>(
         let Ok(parsed) = serde_json::from_str::<ClientMsg>(&text) else { continue };
         let mut h = hub.lock().await;
         let keep_open = h.handle(cid, parsed);
-        identified = h.clients.get(&cid).is_some_and(|c| !matches!(c.role, Role::Unknown));
+        identified = h.clients.get(&cid).is_some_and(|c| c.role.is_known());
         h.broadcast();
         drop(h);
         if !keep_open {
@@ -685,14 +713,22 @@ mod tests {
         out
     }
 
-    fn assistant_hello(passcode: &str) -> ClientMsg {
-        hello_as("Front", passcode)
+    /// Logs window `cid` in as the Front assistant, the way the app does.
+    fn log_in(hub: &mut Hub, cid: u64, rx: &mut mpsc::Receiver<Message>, passcode: &str) -> bool {
+        log_in_as(hub, cid, rx, "Front", passcode)
     }
 
-    /// What the app sends for an assistant who typed `passcode`.
-    fn hello_as(name: &str, passcode: &str) -> ClientMsg {
-        let proof = secure::assistant_proof(passcode, &TEST_BINDING);
-        ClientMsg::HelloAssistant { name: name.into(), proof }
+    /// Runs the whole login for an assistant who typed `passcode`. Like an
+    /// attacker, it sends its confirmation even if the hub's did not match,
+    /// so the hub's own check is what is tested. False if the hub refused.
+    fn log_in_as(hub: &mut Hub, cid: u64, rx: &mut mpsc::Receiver<Message>, name: &str, passcode: &str) -> bool {
+        let (login, spake) = secure::AssistantLogin::start(passcode, &TEST_BINDING);
+        if !hub.handle(cid, ClientMsg::HelloAssistant { name: name.into(), spake }) {
+            return false;
+        }
+        let challenge = inbox(rx).into_iter().find(|m| m["type"] == "auth_challenge").unwrap();
+        let confirm = login.confirm_without_checking(challenge["spake"].as_str().unwrap());
+        hub.handle(cid, ClientMsg::AssistantConfirm { confirm })
     }
 
     #[test]
@@ -707,17 +743,45 @@ mod tests {
     fn guessing_passcodes_locks_the_pc_out() {
         let mut hub = Hub::new("K7Q-4MZ".into());
         for _ in 0..MAX_FAILED_AUTH {
-            let (cid, _rx) = connect_from(&mut hub, "192.168.1.20");
-            assert!(!hub.handle(cid, assistant_hello("AAA-AAA")));
+            let (cid, mut rx) = connect_from(&mut hub, "192.168.1.20");
+            assert!(!log_in(&mut hub, cid, &mut rx, "AAA-AAA"));
         }
         // Even the right passcode is refused from that PC now...
         let (cid, mut rx) = connect_from(&mut hub, "192.168.1.20");
-        assert!(!hub.handle(cid, assistant_hello("K7Q-4MZ")));
+        assert!(!log_in(&mut hub, cid, &mut rx, "K7Q-4MZ"));
         assert!(hub.assistant_name(cid).is_none());
         assert!(inbox(&mut rx)[0]["message"].as_str().unwrap().contains("Too many"));
         // ...but the real assistant on another PC can still log in.
-        let (back, _rx) = connect_from(&mut hub, "192.168.1.40");
-        assert!(hub.handle(back, assistant_hello("K7Q-4MZ")));
+        let (back, mut rx) = connect_from(&mut hub, "192.168.1.40");
+        assert!(log_in(&mut hub, back, &mut rx, "K7Q-4MZ"));
+    }
+
+    #[test]
+    fn a_login_that_is_never_confirmed_counts_as_a_wrong_guess() {
+        // Someone posing as an assistant learns from the hub's answer whether
+        // their guess was right, so each answer must use up one guess.
+        let mut hub = Hub::new("K7Q-4MZ".into());
+        for _ in 0..MAX_FAILED_AUTH {
+            let (cid, mut rx) = connect_from(&mut hub, "192.168.1.20");
+            let (_, spake) = secure::AssistantLogin::start("AAA-AAA", &TEST_BINDING);
+            assert!(hub.handle(cid, ClientMsg::HelloAssistant { name: "Front".into(), spake }));
+            assert_eq!(inbox(&mut rx)[0]["type"], "auth_challenge");
+            // Halfway through the login it sees nothing and controls nothing.
+            hub.handle(cid, ClientMsg::Claim { id: 1 });
+            assert!(hub.assistant_name(cid).is_none());
+            hub.broadcast();
+            assert!(inbox(&mut rx).is_empty());
+            hub.disconnect(cid);
+        }
+        assert!(hub.is_locked_out("192.168.1.20".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_confirmation_without_a_login_is_ignored() {
+        let mut hub = Hub::new("K7Q-4MZ".into());
+        let (cid, _rx) = connect(&mut hub);
+        assert!(hub.handle(cid, ClientMsg::AssistantConfirm { confirm: "00".repeat(32) }));
+        assert!(hub.assistant_name(cid).is_none());
     }
 
     #[test]
@@ -740,7 +804,7 @@ mod tests {
     fn wrong_passcode_is_rejected_and_closes() {
         let mut hub = Hub::new("K7Q-4MZ".into());
         let (cid, mut rx) = connect(&mut hub);
-        assert!(!hub.handle(cid, assistant_hello("AAA-AAA")));
+        assert!(!log_in(&mut hub, cid, &mut rx, "AAA-AAA"));
         assert!(hub.assistant_name(cid).is_none());
         assert_eq!(inbox(&mut rx)[0]["type"], "auth_error");
     }
@@ -749,7 +813,7 @@ mod tests {
     fn right_passcode_works_even_lowercase() {
         let mut hub = Hub::new("K7Q-4MZ".into());
         let (cid, mut rx) = connect(&mut hub);
-        assert!(hub.handle(cid, assistant_hello(" k7q-4mz ")));
+        assert!(log_in(&mut hub, cid, &mut rx, " k7q-4mz "));
         assert_eq!(hub.assistant_name(cid).as_deref(), Some("Front"));
         assert_eq!(inbox(&mut rx)[0]["type"], "auth_ok");
     }
@@ -834,8 +898,8 @@ mod tests {
 
         // Without encryption, even the right passcode is refused.
         let (mut plain, _) = connect_async(&url).await.unwrap();
-        let proof = secure::assistant_proof(&passcode, &[0; secure::BINDING_LEN]);
-        let hello = json!({ "type": "hello_assistant", "name": "Back", "proof": proof });
+        let (_, spake) = secure::AssistantLogin::start(&passcode, &[0; secure::BINDING_LEN]);
+        let hello = json!({ "type": "hello_assistant", "name": "Back", "spake": spake });
         plain.send(Message::text(hello.to_string())).await.unwrap();
         let refused = next_json(&mut plain).await;
         assert_eq!(refused["type"], "auth_error");
@@ -947,14 +1011,78 @@ mod tests {
         }
     }
 
+    /// A fake hub in the middle: it decrypts the app's connection with its
+    /// own certificate, opens its own encrypted connection to the real hub and
+    /// relays the login between them. The app must refuse it, because the
+    /// two TLS sessions differ, and the passcode must not reach the fake hub.
+    #[tokio::test]
+    async fn a_fake_hub_in_the_middle_cannot_log_in_or_fool_the_assistant() {
+        use crate::client::{tests::open_test, Hello, HubEvent};
+        use rustls::pki_types::ServerName;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (passcode, hub_port) = start_on(0).await.unwrap();
+        let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake_port = fake.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            let acceptor = secure::hub_tls().unwrap();
+            while let Ok((app, _)) = fake.accept().await {
+                let app = acceptor.accept(app).await.unwrap();
+                let hub = TcpStream::connect(("127.0.0.1", hub_port)).await.unwrap();
+                let name = ServerName::IpAddress(IpAddr::from([127, 0, 0, 1]).into());
+                let hub = secure::client_tls().unwrap().connect(name, hub).await.unwrap();
+                let (app_in, app_out) = tokio::io::split(app);
+                let (hub_in, hub_out) = tokio::io::split(hub);
+                tokio::spawn(relay(app_in, hub_out, record.clone()));
+                tokio::spawn(relay(hub_in, app_out, record.clone()));
+            }
+        });
+
+        /// Copy decrypted bytes one way, recording them.
+        async fn relay(
+            mut from: impl AsyncRead + Unpin,
+            mut to: impl AsyncWrite + Unpin,
+            record: Arc<std::sync::Mutex<Vec<u8>>>,
+        ) {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf).await {
+                record.lock().unwrap().extend_from_slice(&buf[..n]);
+                if to.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        let hello = Hello::HelloAssistant { name: "Back".into(), passcode: passcode.clone() };
+        let (_, mut events) = open_test(fake_port, hello);
+        async fn wait(events: &mut mpsc::UnboundedReceiver<HubEvent>) -> Option<HubEvent> {
+            tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap()
+        }
+        assert_eq!(wait(&mut events).await, Some(HubEvent::Open));
+        let Some(HubEvent::Message { text }) = wait(&mut events).await else { panic!("expected a message") };
+        let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(msg["type"], "auth_error");
+        assert!(msg["message"].as_str().unwrap().contains("not the real hub"));
+        assert_eq!(wait(&mut events).await, Some(HubEvent::Closed));
+
+        // The fake hub read the login in the clear, but the passcode is not in it.
+        let seen = seen.lock().unwrap();
+        assert!(seen.windows(5).any(|w| w == b"spake"), "the fake hub should have relayed the login");
+        for secret in [passcode.as_str(), &passcode.replace('-', "")] {
+            assert!(!seen.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        }
+    }
+
     #[test]
     fn only_the_claiming_assistant_can_release_or_resolve() {
         let mut hub = Hub::new("K7Q-4MZ".into());
-        let (front, _r1) = connect(&mut hub);
-        let (back, _r2) = connect(&mut hub);
+        let (front, mut r1) = connect(&mut hub);
+        let (back, mut r2) = connect(&mut hub);
         let (s, _r3) = connect(&mut hub);
-        hub.handle(front, assistant_hello("K7Q-4MZ"));
-        hub.handle(back, hello_as("Back", "K7Q-4MZ"));
+        assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
+        assert!(log_in_as(&mut hub, back, &mut r2, "Back", "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
         hub.handle(s, ClientMsg::Flare { question: "".into() });
         let id = hub.flares[0].id;
@@ -972,9 +1100,9 @@ mod tests {
     #[test]
     fn claims_are_released_when_the_assistant_leaves() {
         let mut hub = Hub::new("K7Q-4MZ".into());
-        let (front, _r1) = connect(&mut hub);
+        let (front, mut r1) = connect(&mut hub);
         let (s, _r2) = connect(&mut hub);
-        hub.handle(front, assistant_hello("K7Q-4MZ"));
+        assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
         hub.handle(s, ClientMsg::Flare { question: "".into() });
         let id = hub.flares[0].id;
@@ -986,17 +1114,16 @@ mod tests {
     #[test]
     fn passcode_without_dash_works() {
         let mut hub = Hub::new("K7Q-4MZ".into());
-        let (cid, _rx) = connect(&mut hub);
-        assert!(hub.handle(cid, assistant_hello("k7q4mz")));
+        let (cid, mut rx) = connect(&mut hub);
+        assert!(log_in(&mut hub, cid, &mut rx, "k7q4mz"));
         assert_eq!(hub.assistant_name(cid).as_deref(), Some("Front"));
     }
 
     #[test]
     fn unknown_seat_name_is_rejected() {
         let mut hub = Hub::new("K7Q-4MZ".into());
-        let (cid, _rx) = connect(&mut hub);
-        let hello = hello_as(&"x".repeat(10_000), "K7Q-4MZ");
-        assert!(!hub.handle(cid, hello));
+        let (cid, mut rx) = connect(&mut hub);
+        assert!(!log_in_as(&mut hub, cid, &mut rx, &"x".repeat(10_000), "K7Q-4MZ"));
         assert!(hub.assistant_name(cid).is_none());
     }
 
@@ -1058,7 +1185,8 @@ mod tests {
         let mut hub = Hub::new("K7Q-4MZ".into());
         let (cid, _rx) = connect(&mut hub);
         hub.handle(cid, ClientMsg::HelloStudent { pc: 7 });
-        hub.handle(cid, assistant_hello("K7Q-4MZ"));
+        let (_, spake) = secure::AssistantLogin::start("K7Q-4MZ", &TEST_BINDING);
+        hub.handle(cid, ClientMsg::HelloAssistant { name: "Front".into(), spake });
         assert!(hub.assistant_name(cid).is_none());
         assert_eq!(hub.student_pc(cid), Some(7));
     }
@@ -1083,7 +1211,7 @@ mod tests {
         let (s7, mut s7_rx) = connect(&mut hub);
         let (s9, _s9_rx) = connect(&mut hub);
         let (stranger, mut stranger_rx) = connect(&mut hub); // never said hello
-        hub.handle(a, assistant_hello("K7Q-4MZ"));
+        assert!(log_in(&mut hub, a, &mut a_rx, "K7Q-4MZ"));
         hub.handle(s7, ClientMsg::HelloStudent { pc: 7 });
         hub.handle(s9, ClientMsg::HelloStudent { pc: 9 });
         hub.handle(s9, ClientMsg::Flare { question: "first".into() });
@@ -1109,11 +1237,11 @@ mod tests {
     #[test]
     fn two_assistants_cannot_claim_the_same_flare() {
         let mut hub = Hub::new("K7Q-4MZ".into());
-        let (front, _r1) = connect(&mut hub);
-        let (back, _r2) = connect(&mut hub);
+        let (front, mut r1) = connect(&mut hub);
+        let (back, mut r2) = connect(&mut hub);
         let (s, _r3) = connect(&mut hub);
-        hub.handle(front, assistant_hello("K7Q-4MZ"));
-        hub.handle(back, hello_as("Back", "K7Q-4MZ"));
+        assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
+        assert!(log_in_as(&mut hub, back, &mut r2, "Back", "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
         hub.handle(s, ClientMsg::Flare { question: "".into() });
         let id = hub.flares[0].id;

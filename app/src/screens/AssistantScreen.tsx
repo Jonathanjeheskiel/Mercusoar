@@ -85,8 +85,8 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
       )}
       {status === "rejected" && (
         <p className="banner banner-error" role="alert">
-          The hub refused this window: {rejectReason || "wrong passcode"}. Exit and type the passcode shown on
-          the front assistant's screen.
+          Could not log in: {rejectReason || "wrong passcode"}. Exit and type the passcode shown on the front
+          assistant's screen.
         </p>
       )}
 
