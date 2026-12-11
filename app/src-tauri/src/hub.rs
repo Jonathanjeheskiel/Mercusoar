@@ -428,6 +428,7 @@ impl Hub {
                     b.viewing = true;
                     let (viewer, id) = (b.viewer, b.flare_id);
                     self.push_to(viewer, beam_state(id, "viewing", None));
+                    self.log(|log| log.beam_viewed(id));
                 } else {
                     self.end_beam(i, "declined", "The student said no.");
                 }
@@ -1736,6 +1737,7 @@ mod tests {
 
         lab.hub.handle(lab.student, ClientMsg::BeamAnswer { allow: true });
         assert_eq!(of_type(&mut lab.front_rx, "beam_state")[0]["state"], "viewing");
+        assert_eq!(lab.hub.logbook.as_ref().unwrap().beam_views(lab.id), 1);
         lab.hub.forward_frame(lab.student, Bytes::from_static(b"jpeg"));
         assert_eq!(frames(&mut lab.front_rx), vec![Bytes::from_static(b"jpeg")]);
         // Only the assistant who asked gets the screen.
@@ -1770,6 +1772,7 @@ mod tests {
         let mut lab = beam_lab();
         lab.start(false);
         assert!(lab.hub.beams.is_empty());
+        assert_eq!(lab.hub.logbook.as_ref().unwrap().beam_views(lab.id), 0);
         let states: Vec<_> = of_type(&mut lab.front_rx, "beam_state").iter().map(|m| m["state"].clone()).collect();
         assert_eq!(states, ["asking", "declined"]);
         lab.hub.forward_frame(lab.student, Bytes::from_static(b"jpeg"));
