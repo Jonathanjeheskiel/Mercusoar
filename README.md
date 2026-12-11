@@ -71,6 +71,7 @@ Mercusoar is a Windows desktop app that runs on every lab PC. It turns the raise
 - **Two assistants, no double work.** An assistant claims a Flare with "I'll take it", and the other assistant sees that it is taken.
 - **Explain at the front.** Shows only the question text, full screen on the projector, never the PC number. The whole class learns from it and the student stays anonymous.
 - **Assistant lock.** The assistant view needs a passcode that changes every session. A PC that guesses wrong too many times is locked out.
+- **Encrypted connections.** Every connection between a lab PC and the hub uses TLS 1.3, so another laptop on the same Wi-Fi cannot read Flares, PC numbers or the passcode. The passcode itself is never sent.
 - **Lab config file.** Each lab PC can be fixed to its role and PC number, so students can't pick the assistant role.
 
 ### What makes it different
@@ -90,6 +91,8 @@ A help button on its own is not new. Classroom suites such as Veyon, NetSupport 
 |---|---|
 | ✅ Built | Real-time hub, Flare, queue, Lab Chart, claim / release / resolve, projector view, passcode lock, lab config |
 | ✅ Built | **Finding the hub automatically**: students no longer type the hub's IP address |
+| ✅ Built | **Encrypted connections** (TLS 1.3), and an assistant login that never sends the passcode |
+| 🔜 Next | Pinning the hub's certificate in the lab config, so a fake hub in the middle is refused |
 | 🔜 Next | **Beam**: after a Flare, the assistant can ask to view that student's screen and send a private hint. Nothing opens until the student approves, a bar stays on screen with a Stop button, and remote control needs a second approval. |
 | 🔜 Next | **Logbook**: a history of help requests, stored in SQLite, with a session summary by task so assistants see which tasks students struggle with |
 | 🔜 Next | Room layouts for every lab, and reconnecting automatically after a restart |
@@ -127,7 +130,7 @@ The app keeps the night-sea look of the lighthouse logo. **Amber** is kept for F
 
 ```
  Student PC 7 ─┐
- Student PC 12 ─┼──  WebSocket (LAN, port 47800)  ──►  Hub (runs inside the Front assistant's app, PC 1)
+ Student PC 12 ─┼──  WebSocket over TLS (LAN, port 47800)  ──►  Hub (runs inside the Front assistant's app, PC 1)
  Student PC … ─┘                                         │
                                                          ├──►  Front assistant (PC 1)
                                                          └──►  Back assistant  (PC 40, needs the passcode)
@@ -136,10 +139,12 @@ The app keeps the night-sea look of the lighthouse logo. **Amber** is kept for F
 - The **hub** is a small WebSocket server written in Rust. It runs inside the Front assistant's app, so nothing else needs to be installed.
 - The hub sends each student **only their own Flare**. Only assistants receive the queue and the PC numbers.
 - The hub only uses the lab's local network. Nothing goes to the internet.
+- **Encryption:** each lab PC's connection to the hub uses TLS 1.3. The hub makes a new certificate every session, like the passcode. The app opens the connection from Rust, not from the web page, because a web view refuses a certificate made by the hub itself. An assistant never sends the passcode: the app sends an HMAC of it, tied to that one TLS session, so a proof copied by someone in the middle is useless at the real hub. The hub accepts unencrypted connections only from its own PC (127.0.0.1), where the traffic never leaves the computer; `npm run demo` uses that.
+- **What encryption does not cover yet:** the app cannot check that the certificate belongs to the real hub, because a lab has no certificate authority. Someone who actively intercepts the network (for example by ARP spoofing) could still read a student's own Flare, or record an assistant's login and try to guess the 6-character passcode offline. Fixing `hub_address` in the lab config makes this harder. Pinning the hub's certificate in the lab config is on the roadmap.
 - **Finding the hub:** when a student opens Mercusoar, it asks the local network "is there a Mercusoar hub?" (a small UDP broadcast on port **47801**). The hub answers, and the student joins it. Only the hub PC listens for this question, so student PCs need no firewall change.
 - If **more than one** hub answers, Mercusoar does not join automatically. It lists the addresses and asks the student to check with the assistant, because a classmate could run a fake hub. On real lab PCs, set `hub_address` in the lab config: then Mercusoar never searches.
 
-**Tech stack:** [Tauri 2](https://tauri.app) (Rust) · React 19 + TypeScript · Vite · tokio + tokio-tungstenite (WebSocket)
+**Tech stack:** [Tauri 2](https://tauri.app) (Rust) · React 19 + TypeScript · Vite · tokio + tokio-tungstenite (WebSocket) · rustls + ring (TLS)
 
 ---
 
@@ -242,10 +247,12 @@ app/
 │   ├── screens/             Setup, Student and Assistant screens
 │   ├── components/          Lab Chart, projector view, connection badge, logo
 │   ├── protocol.ts          Messages exchanged with the hub
-│   └── useHub.ts            WebSocket connection, reconnects automatically
+│   └── useHub.ts            Connection to the hub (through Rust), reconnects automatically
 ├── src-tauri/               Rust backend
 │   └── src/
 │       ├── hub.rs           The hub: queue, roles, passcode, limits (with tests)
+│       ├── client.rs        This window's encrypted connection to the hub (with tests)
+│       ├── secure.rs        TLS setup and the passcode proof (with tests)
 │       ├── discovery.rs     Finding the hub on the network (with tests)
 │       └── lib.rs           Tauri commands and the lab config loader
 └── scripts/demo-students.mjs   Simulated students for demos (test data only)
@@ -255,7 +262,7 @@ app/
 
 - **Anonymous to classmates:** no student ever receives another student's PC number or question.
 - **Minimal data:** a Flare holds only a PC number, an optional question, when it was sent and who claimed it. There are no names, accounts or student IDs, and the queue ends with the session.
-- **Tested:** all 31 automated tests pass (`npm test`), and the full flow from Flare to claim, resolve and projector has run on a team laptop with simulated students. Finding the hub automatically has been tested on one laptop; a test across two laptops on a phone hotspot is next.
+- **Tested:** all 36 automated tests pass (`npm test`), including one that relays the traffic through a recording proxy and checks that no passcode or question can be read from it, and the full flow from Flare to claim, resolve and projector has run on a team laptop with simulated students. Finding the hub automatically has been tested on one laptop; a test across two laptops on a phone hotspot is next.
 - **Simulated data:** `npm run demo` creates fake students. Any demo that uses it is labeled as simulated.
 - **Prototype:** Mercusoar has not been tested with real students in a lab yet. Beam and the Logbook are planned but not built.
 
