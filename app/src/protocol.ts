@@ -30,6 +30,20 @@ export const MAX_HINT = 300;
 /** Where an assistant's Beam request stands. */
 export type BeamPhase = "asking" | "viewing" | "declined" | "ended";
 
+/** Beam control: whether the assistant may click and type on the student's PC. */
+export type ControlState = "off" | "asking" | "on";
+
+/**
+ * One mouse or keyboard event for the controlled PC (Input in control.rs).
+ * x and y are fractions (0 to 1) of the shared screen. Wheel: 120 is one
+ * notch, positive dy scrolls down. Key codes are KeyboardEvent.code values.
+ */
+export type BeamInput =
+  | { kind: "move"; x: number; y: number }
+  | { kind: "button"; button: "left" | "right" | "middle"; down: boolean; x: number; y: number }
+  | { kind: "wheel"; dx: number; dy: number }
+  | { kind: "key"; code: string; down: boolean };
+
 /** Messages the hub sends to us. */
 export type HubMessage =
   | { type: "state"; now_ms: number; flares: Flare[]; online: number[] } // assistants only
@@ -41,8 +55,14 @@ export type HubMessage =
   | { type: "beam_ask"; assistant: string }
   | { type: "beam_hint"; text: string }
   | { type: "beam_end"; reason: string }
+  // Beam control, students: an assistant asks to control this PC; it ended.
+  | { type: "beam_control_ask"; assistant: string }
+  | { type: "beam_control_end"; reason: string }
   // Beam, assistants: where my request for Flare `id` stands.
-  | { type: "beam_state"; id: number; state: BeamPhase; reason: string | null };
+  | { type: "beam_state"; id: number; state: BeamPhase; reason: string | null }
+  // Beam control, assistants: where my request to control Flare `id`'s PC stands.
+  // same_pc: the student window runs on this same computer (a one-laptop demo).
+  | { type: "beam_control"; id: number; state: ControlState; reason: string | null; same_pc?: boolean };
 
 /**
  * Who this window is. The connection in Rust (client.rs) uses it once after
@@ -66,4 +86,10 @@ export type ClientMessage =
   | { type: "beam_hint"; id: number; text: string }
   // Beam (students): answer the request; stop sharing.
   | { type: "beam_answer"; allow: boolean }
-  | { type: "beam_stop"; id?: number };
+  | { type: "beam_stop"; id?: number }
+  // Beam control (assistants): ask to control, send input. (Students): answer.
+  // Either side gives control back with beam_control_stop.
+  | { type: "beam_control_request"; id: number }
+  | { type: "beam_control_answer"; allow: boolean }
+  | { type: "beam_control_stop"; id?: number }
+  | { type: "beam_input"; id: number; input: BeamInput };

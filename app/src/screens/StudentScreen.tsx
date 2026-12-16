@@ -1,24 +1,39 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import ConfirmInline from "../components/ConfirmInline";
 import ConnectionBadge from "../components/ConnectionBadge";
 import Logo from "../components/Logo";
-import { FIRST_TASK, HubMessage, LAST_TASK, MyFlare } from "../protocol";
+import { ControlState, FIRST_TASK, HubMessage, LAST_TASK, MyFlare } from "../protocol";
 import { useHub } from "../useHub";
 
 const MAX_QUESTION = 200; // same limit as the hub
 
 type Props = { pc: number; hubAddress: string; onExit: () => void };
 
-/** Beam on this PC: an assistant asked to see the screen, or is seeing it. */
+/**
+ * Beam on this PC: an assistant asked to see the screen, or is seeing it.
+ * While sharing, the assistant may also ask to control it (a second yes),
+ * and the student may minimize the bar.
+ */
 type Beam =
   | { phase: "asking"; assistant: string }
-  | { phase: "sharing"; assistant: string; hint: string | null };
+  | { phase: "sharing"; assistant: string; hint: string | null; control: ControlState; compact: boolean };
+
+/** End control on this PC: no more clicks or keys from the assistant. */
+function stopControlHere() {
+  void invoke("beam_control", { id: 0, on: false });
+}
 
 /** Stop sending the screen and give the window back its normal size. */
 function stopSharing() {
+  stopControlHere();
   void invoke("beam_stop");
   void invoke("beam_bar", { on: false });
+}
+
+/** Size the sharing bar: full, or minimized to its status and Stop. */
+function sizeBar(compact: boolean) {
+  void invoke("beam_bar", { on: true, compact });
 }
 
 export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
@@ -26,6 +41,9 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
   const [justResolved, setJustResolved] = useState(false);
   const [question, setQuestion] = useState("");
   const [task, setTask] = useState("");
+  /** Set when Send was pressed with an empty question. */
+  const [needQuestion, setNeedQuestion] = useState(false);
+  const questionRef = useRef<HTMLTextAreaElement>(null);
   const [beam, setBeam] = useState<Beam | null>(null);
 
   function onMessage(msg: HubMessage) {
@@ -35,8 +53,15 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
       setBeam({ phase: "asking", assistant: msg.assistant });
       void invoke("beam_attention"); // the student may be in another window
     }
-    if (msg.type === "beam_hint") {
-      setBeam((b) => (b?.phase === "sharing" ? { ...b, hint: msg.text } : b));
+    // A hint or a control question opens a minimized bar, so it is seen.
+    if (msg.type === "beam_hint" || msg.type === "beam_control_ask") {
+      if (beam?.phase === "sharing" && beam.compact) sizeBar(false);
+      const change = msg.type === "beam_hint" ? { hint: msg.text } : { control: "asking" as const };
+      setBeam((b) => (b?.phase === "sharing" ? { ...b, ...change, compact: false } : b));
+    }
+    if (msg.type === "beam_control_end") {
+      stopControlHere();
+      setBeam((b) => (b?.phase === "sharing" ? { ...b, control: "off" } : b));
     }
     if (msg.type === "beam_end") {
       stopSharing();
@@ -67,8 +92,8 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
     send({ type: "beam_answer", allow });
     if (allow && id !== null) {
       void invoke("beam_start", { id });
-      void invoke("beam_bar", { on: true });
-      setBeam({ phase: "sharing", assistant: beam.assistant, hint: null });
+      sizeBar(false);
+      setBeam({ phase: "sharing", assistant: beam.assistant, hint: null, control: "off", compact: false });
     } else {
       setBeam(null);
     }
@@ -80,6 +105,29 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
     setBeam(null);
   }
 
+  /** The second yes: the assistant may click and type on this PC. */
+  async function answerControl(allow: boolean) {
+    if (beam?.phase !== "sharing" || beam.control !== "asking") return;
+    const id = connectionId();
+    const yes = allow && id !== null;
+    // Accept input here before the hub starts passing it on.
+    if (yes) await invoke("beam_control", { id, on: true }).catch(() => undefined);
+    send({ type: "beam_control_answer", allow: yes });
+    setBeam((b) => (b?.phase === "sharing" ? { ...b, control: yes ? "on" : "off" } : b));
+  }
+
+  function stopControl() {
+    send({ type: "beam_control_stop" });
+    stopControlHere();
+    setBeam((b) => (b?.phase === "sharing" ? { ...b, control: "off" } : b));
+  }
+
+  function setCompact(compact: boolean) {
+    if (beam?.phase !== "sharing") return;
+    sizeBar(compact);
+    setBeam((b) => (b?.phase === "sharing" ? { ...b, compact } : b));
+  }
+
   // The task number is optional; when typed it must be a lab task.
   const taskNumber = Number(task);
   const taskValid = task === "" || (Number.isInteger(taskNumber) && taskNumber >= FIRST_TASK && taskNumber <= LAST_TASK);
@@ -87,15 +135,31 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
   function sendFlare(e: React.FormEvent) {
     e.preventDefault();
     if (!taskValid) return;
-    send({ type: "flare", question: question.trim(), ...(task !== "" && { task: taskNumber }) });
+    // The hub ignores a Flare without a question (spaces don't count).
+    const text = question.trim();
+    if (!text) {
+      setNeedQuestion(true);
+      questionRef.current?.focus();
+      return;
+    }
+    send({ type: "flare", question: text, ...(task !== "" && { task: taskNumber }) });
     setJustResolved(false);
+    setNeedQuestion(false);
     setQuestion("");
     setTask("");
   }
 
   // While sharing, the window is a small bar on top of everything (beam_bar).
   if (beam?.phase === "sharing") {
-    return <BeamBar assistant={beam.assistant} hint={beam.hint} onStop={stopBeam} />;
+    return (
+      <BeamBar
+        beam={beam}
+        onStop={stopBeam}
+        onAnswerControl={(allow) => void answerControl(allow)}
+        onStopControl={stopControl}
+        onCompact={setCompact}
+      />
+    );
   }
 
   return (
@@ -138,7 +202,7 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
               </button>
             </div>
           ) : (
-            <form className="flare-form" onSubmit={sendFlare}>
+            <form className="flare-form" onSubmit={sendFlare} noValidate>
               <h1>Stuck? Send a Flare.</h1>
               <p className="help">
                 A lab assistant will help you. Your classmates won't know who asked.
@@ -165,16 +229,28 @@ export default function StudentScreen({ pc, hubAddress, onExit }: Props) {
                 </p>
               )}
               <label htmlFor="question" className="field-label">
-                What are you stuck on? <span className="muted">(optional)</span>
+                What are you stuck on?
               </label>
               <textarea
                 id="question"
+                ref={questionRef}
                 rows={3}
                 maxLength={MAX_QUESTION}
+                required
                 value={question}
-                onChange={(e) => setQuestion(e.target.value)}
+                onChange={(e) => {
+                  setQuestion(e.target.value);
+                  if (e.target.value.trim()) setNeedQuestion(false);
+                }}
                 placeholder="e.g. my CSS file is not loading"
+                aria-invalid={needQuestion}
+                aria-describedby={needQuestion ? "question-help" : undefined}
               />
+              {needQuestion && (
+                <p id="question-help" className="error">
+                  Type a few words about what you're stuck on, so the assistant knows before walking over.
+                </p>
+              )}
               <p className="char-count">{question.length}/{MAX_QUESTION}</p>
               <button type="submit" className="btn-flare" disabled={!connected || !taskValid}>
                 Send a Flare
@@ -213,23 +289,88 @@ function BeamConsent({ assistant, onAnswer }: { assistant: string; onAnswer: (al
   );
 }
 
-/** Shown (as a small always-on-top window) while the screen is shared. */
-function BeamBar({ assistant, hint, onStop }: { assistant: string; hint: string | null; onStop: () => void }) {
+type Sharing = Extract<Beam, { phase: "sharing" }>;
+
+type BarProps = {
+  beam: Sharing;
+  onStop: () => void;
+  onAnswerControl: (allow: boolean) => void;
+  onStopControl: () => void;
+  onCompact: (compact: boolean) => void;
+};
+
+/**
+ * Shown (as a small always-on-top window) while the screen is shared. Stop is
+ * always on it, minimized or not, so the student can end the Beam at once.
+ */
+function BeamBar({ beam, onStop, onAnswerControl, onStopControl, onCompact }: BarProps) {
+  const { assistant, hint, control } = beam;
+  const controlled = control === "on";
+
+  if (beam.compact) {
+    return (
+      <main className={`beam-bar beam-bar-mini ${controlled ? "beam-bar-control" : ""}`} role="status">
+        <div className="beam-bar-row">
+          <span className="beam-dot" aria-hidden="true" />
+          <strong>{controlled ? `${assistant} has control` : "Screen shared"}</strong>
+          <button className="btn-small" onClick={() => onCompact(false)}>
+            Show
+          </button>
+          <button className="btn-stop" onClick={onStop}>
+            Stop
+          </button>
+        </div>
+      </main>
+    );
+  }
+
   return (
-    <main className="beam-bar" role="status">
+    <main className={`beam-bar ${controlled ? "beam-bar-control" : ""}`} role="status">
       <div className="beam-bar-row">
         <span className="beam-dot" aria-hidden="true" />
-        <strong>The {assistant} assistant is viewing your screen</strong>
+        <strong>
+          {controlled
+            ? `The ${assistant} assistant is controlling your PC`
+            : `The ${assistant} assistant is viewing your screen`}
+        </strong>
+        <button className="btn-small" onClick={() => onCompact(true)} title="Make this bar smaller. Stop stays on it.">
+          Minimize
+        </button>
         <button className="btn-stop" onClick={onStop}>
           Stop
         </button>
       </div>
+      {control === "asking" ? (
+        <div className="beam-control-ask" role="alertdialog" aria-labelledby="control-ask-title">
+          <p id="control-ask-title">
+            <strong>They also want to use your mouse and keyboard.</strong>{" "}
+            <span className="muted">Until you press Stop control. You can still use yours.</span>
+          </p>
+          <div className="beam-actions">
+            <button className="btn-flare btn-compact" onClick={() => onAnswerControl(true)}>
+              Allow control
+            </button>
+            <button className="btn-secondary btn-compact" onClick={() => onAnswerControl(false)}>
+              No thanks
+            </button>
+          </div>
+        </div>
+      ) : controlled ? (
+        <div className="beam-control-on">
+          <p className="help">They can click and type on this PC.</p>
+          <button className="btn-secondary btn-compact" onClick={onStopControl}>
+            Stop control
+          </button>
+        </div>
+      ) : null}
       {hint ? (
         <p className="beam-hint" aria-live="polite">
           <span className="muted">Hint from {assistant}:</span> {hint}
         </p>
       ) : (
-        <p className="help">They can only look. Scroll or open files to show them what they need.</p>
+        control === "off" && (
+          <p className="help">They can only look. Scroll or open files to show them what they need.</p>
+        )
       )}
     </main>
   );

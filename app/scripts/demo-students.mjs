@@ -19,7 +19,7 @@ const QUESTIONS = [
   [4, "Error: Cannot read properties of undefined"],
   [4, "How do I link the JavaScript file to the HTML?"],
   [null, "My form submits but the page reloads"],
-  [null, ""],
+  [null, "My page shows nothing at all"],
   [5, "the image path is broken"],
   [2, "What is the difference between id and class?"],
 ];

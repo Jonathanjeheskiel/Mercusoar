@@ -23,6 +23,11 @@
 //! screen. Nothing is shown until the student says yes, and either side can
 //! stop it at any time. Screen frames are binary WebSocket messages that the
 //! hub passes on to that one assistant only; they are never stored.
+//!
+//! Beam control: while viewing, that assistant can ask to also click and
+//! type on the student's PC. That needs a second yes from the student, and
+//! either side can end it. Only then does the hub pass `beam_input` events on,
+//! from that one assistant to that one student.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -42,6 +47,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 
+use crate::control::Input;
 use crate::logbook::{self, Logbook};
 use crate::secure::{self, Binding, HubKey, HubLogin};
 
@@ -58,7 +64,16 @@ const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 /// beam.rs keeps every frame under this.
 pub const MAX_FRAME_BYTES: usize = 512 * 1024;
 /// Screen frames per second passed on for one Beam. Extra frames are dropped.
-const MAX_FRAMES_PER_SEC: u32 = 6;
+/// beam.rs sends up to 10, and fewer while the screen does not change.
+const MAX_FRAMES_PER_SEC: u32 = 15;
+/// Binary messages per second one window may send before it is disconnected.
+/// Counted apart from MAX_MESSAGES_PER_SEC, so a live screen never uses up
+/// the budget for clicks; well above what beam.rs sends.
+const MAX_BINARY_PER_SEC: u32 = 30;
+/// Beam control events (mouse and keys) per second one assistant window may
+/// send. Extra events are dropped, not punished: the app sends about 30
+/// pointer moves a second plus clicks and keys.
+const MAX_INPUTS_PER_SEC: u32 = 120;
 /// Longest hint an assistant can send during a Beam (characters).
 const MAX_HINT_LEN: usize = 300;
 /// Open connections the hub accepts in total, and from one computer.
@@ -137,6 +152,16 @@ enum ClientMsg {
         #[serde(default)]
         id: Option<u64>,
     },
+    // Beam control. The assistant viewing Flare `id` asks to also control
+    // that PC; the student answers; either side gives control back (the
+    // screen stays shared); while it is on, the assistant sends input.
+    BeamControlRequest { id: u64 },
+    BeamControlAnswer { allow: bool },
+    BeamControlStop {
+        #[serde(default)]
+        id: Option<u64>,
+    },
+    BeamInput { id: u64, input: Input },
 }
 
 enum Role {
@@ -185,8 +210,19 @@ struct Beam {
     student: u64,
     /// False until the student says yes. No frames are passed on before.
     viewing: bool,
+    /// Control, asked for and allowed separately from viewing.
+    control: Control,
     /// Start of the current second, and frames passed on in it.
     frames: (Instant, u32),
+}
+
+/// Whether the assistant may click and type on the student's PC.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Control {
+    Off,
+    /// Asked; waiting for the student's second yes.
+    Asking,
+    On,
 }
 
 struct Hub {
@@ -336,6 +372,12 @@ impl Hub {
                 let Some(pc) = self.student_pc(cid) else { return true };
                 let Some(ip) = self.clients.get(&cid).map(|c| c.ip) else { return true };
                 let question: String = question.trim().chars().take(MAX_QUESTION_LEN).collect();
+                // A Flare must say what the student is stuck on, so the
+                // assistant knows before walking over. The app checks this
+                // too; this stops an older or tampered app.
+                if question.is_empty() {
+                    return true;
+                }
                 // A task number outside the lab's tasks is dropped, not refused.
                 let task = task.filter(|t| logbook::TASKS.contains(t));
                 // One open Flare per PC: sending again just updates the question
@@ -417,7 +459,8 @@ impl Hub {
                         self.push_to(student, json!({ "type": "beam_ask", "assistant": seat }));
                         self.push_to(cid, beam_state(id, "asking", None));
                         let frames = (Instant::now(), 0);
-                        self.beams.push(Beam { flare_id: id, pc, viewer: cid, seat, student, viewing: false, frames });
+                        let control = Control::Off;
+                        self.beams.push(Beam { flare_id: id, pc, viewer: cid, seat, student, viewing: false, control, frames });
                     }
                 }
             }
@@ -448,8 +491,69 @@ impl Hub {
                     self.end_beam(i, "ended", reason);
                 }
             }
+            ClientMsg::BeamControlRequest { id } => {
+                let Some(b) = self.beams.iter_mut().find(|b| b.viewer == cid && b.flare_id == id && b.viewing) else {
+                    return true;
+                };
+                if b.control == Control::Off {
+                    b.control = Control::Asking;
+                    let (student, seat) = (b.student, b.seat.clone());
+                    self.push_to(student, json!({ "type": "beam_control_ask", "assistant": seat }));
+                    self.push_to(cid, beam_control(id, "asking", None));
+                }
+            }
+            ClientMsg::BeamControlAnswer { allow } => {
+                let Some(b) = self.beams.iter_mut().find(|b| b.student == cid && b.control == Control::Asking) else {
+                    return true;
+                };
+                let (viewer, id) = (b.viewer, b.flare_id);
+                if allow {
+                    b.control = Control::On;
+                    // On one computer (a demo on one laptop) the assistant's
+                    // own pointer is the one being moved, so the app warns.
+                    let mut on = beam_control(id, "on", None);
+                    on["same_pc"] = json!(self.same_computer(viewer, cid));
+                    self.push_to(viewer, on);
+                    self.log(|log| log.beam_controlled(id));
+                } else {
+                    b.control = Control::Off;
+                    self.push_to(viewer, beam_control(id, "off", Some("The student said no to control.")));
+                }
+            }
+            ClientMsg::BeamControlStop { id } => {
+                let mine = |b: &Beam| b.student == cid || (b.viewer == cid && id.is_none_or(|id| id == b.flare_id));
+                let Some(b) = self.beams.iter_mut().find(|b| mine(b) && b.control != Control::Off) else { return true };
+                b.control = Control::Off;
+                let (student, viewer, flare_id) = (b.student, b.viewer, b.flare_id);
+                let reason = if student == cid { "The student took back control." } else { "You gave back control." };
+                self.push_to(student, json!({ "type": "beam_control_end", "reason": reason }));
+                self.push_to(viewer, beam_control(flare_id, "off", Some(reason)));
+            }
+            // Sent many times a second; the reader loop passes them to
+            // `forward_input` instead, without updating everyone.
+            ClientMsg::BeamInput { id, input } => self.forward_input(cid, id, input),
         }
         true
+    }
+
+    /// Do windows `a` and `b` run on the same computer?
+    fn same_computer(&self, a: u64, b: u64) -> bool {
+        match (self.clients.get(&a), self.clients.get(&b)) {
+            (Some(a), Some(b)) => a.ip == b.ip || (a.ip.is_loopback() && b.ip.is_loopback()),
+            _ => false,
+        }
+    }
+
+    /// Pass one mouse or keyboard event from assistant window `cid` to the
+    /// student whose PC it controls. Dropped unless that student allowed
+    /// control of this Beam, and unless the event makes sense.
+    fn forward_input(&self, cid: u64, id: u64, input: Input) {
+        let Some(b) = self.beams.iter().find(|b| b.viewer == cid && b.flare_id == id && b.control == Control::On) else {
+            return;
+        };
+        if input.is_valid() {
+            self.push_to(b.student, json!({ "type": "beam_input", "input": input }));
+        }
     }
 
     /// Check that assistant `seat` may Beam Flare `id`. Returns the PC and
@@ -669,6 +773,11 @@ fn beam_state(id: u64, state: &str, reason: Option<&str>) -> serde_json::Value {
     json!({ "type": "beam_state", "id": id, "state": state, "reason": reason })
 }
 
+/// A `beam_control` update for that assistant: "asking", "on" or "off".
+fn beam_control(id: u64, state: &str, reason: Option<&str>) -> serde_json::Value {
+    json!({ "type": "beam_control", "id": id, "state": state, "reason": reason })
+}
+
 /// Start listening on every network interface, signing with `key` and
 /// recording Flares in `logbook` (if any). Returns the session passcode once
 /// the port is open, then keeps accepting connections in the background.
@@ -841,6 +950,8 @@ async fn handle_connection<S>(
     let mut identified = false;
     let mut window_start = Instant::now();
     let mut in_window = 0u32;
+    let mut binary_in_window = 0u32;
+    let mut inputs_in_window = 0u32;
 
     // Reader loop: apply each incoming message, then update everyone.
     loop {
@@ -854,22 +965,38 @@ async fn handle_connection<S>(
         if window_start.elapsed() >= Duration::from_secs(1) {
             window_start = Instant::now();
             in_window = 0;
+            binary_in_window = 0;
+            inputs_in_window = 0;
         }
-        in_window += 1;
-        if in_window > MAX_MESSAGES_PER_SEC {
-            break; // flooding; the app reconnects on its own if this was a glitch
+        // Flooding: the app reconnects on its own if this was a glitch.
+        if let Message::Binary(frame) = msg {
+            binary_in_window += 1;
+            if binary_in_window > MAX_BINARY_PER_SEC {
+                break;
+            }
+            hub.lock().await.forward_frame(cid, frame);
+            continue;
         }
-
         let text = match msg {
             Message::Text(text) if text.len() <= MAX_MESSAGE_BYTES => text,
             Message::Text(_) => break, // only screen frames may be this big
-            Message::Binary(frame) => {
-                hub.lock().await.forward_frame(cid, frame);
-                continue;
-            }
             _ => continue,
         };
-        let Ok(parsed) = serde_json::from_str::<ClientMsg>(&text) else { continue };
+        let parsed = serde_json::from_str::<ClientMsg>(&text);
+        // Beam control input has its own budget, and changes nothing anyone
+        // else sees, so it skips the update to every window.
+        if let Ok(ClientMsg::BeamInput { id, input }) = parsed {
+            inputs_in_window += 1;
+            if inputs_in_window <= MAX_INPUTS_PER_SEC {
+                hub.lock().await.forward_input(cid, id, input);
+            }
+            continue;
+        }
+        in_window += 1;
+        if in_window > MAX_MESSAGES_PER_SEC {
+            break;
+        }
+        let Ok(parsed) = parsed else { continue };
         let mut h = hub.lock().await;
         let keep_open = h.handle(cid, parsed);
         identified = h.clients.get(&cid).is_some_and(|c| c.role.is_known());
@@ -1413,7 +1540,7 @@ mod tests {
         assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
         assert!(log_in_as(&mut hub, back, &mut r2, "Back", "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
-        hub.handle(s, ClientMsg::Flare { question: "".into(), task: None });
+        hub.handle(s, ClientMsg::Flare { question: "stuck".into(), task: None });
         let id = hub.flares[0].id;
 
         hub.handle(back, ClientMsg::Resolve { id }); // unclaimed: nothing happens
@@ -1433,7 +1560,7 @@ mod tests {
         let (s, _r2) = connect(&mut hub);
         assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
-        hub.handle(s, ClientMsg::Flare { question: "".into(), task: None });
+        hub.handle(s, ClientMsg::Flare { question: "stuck".into(), task: None });
         let id = hub.flares[0].id;
         hub.handle(front, ClientMsg::Claim { id });
         hub.disconnect(front);
@@ -1487,7 +1614,7 @@ mod tests {
         let (s, _r2) = connect_from(&mut hub, "192.168.1.12");
         assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
-        hub.handle(s, ClientMsg::Flare { question: "".into(), task: None });
+        hub.handle(s, ClientMsg::Flare { question: "stuck".into(), task: None });
         let id = hub.flares[0].id;
         hub.handle(front, ClientMsg::Claim { id });
         hub.disconnect(front);
@@ -1500,6 +1627,22 @@ mod tests {
         assert!(matches!(msg, ClientMsg::Flare { task: None, .. }));
         let msg: ClientMsg = serde_json::from_str(r#"{"type":"flare","question":"hi","task":4}"#).unwrap();
         assert!(matches!(msg, ClientMsg::Flare { task: Some(4), .. }));
+    }
+
+    #[test]
+    fn a_flare_without_a_question_is_ignored() {
+        let mut hub = hub_with_logbook();
+        let (s, _r) = connect_from(&mut hub, "192.168.1.12");
+        hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
+        for blank in ["", "   ", "\n\t "] {
+            assert!(hub.handle(s, ClientMsg::Flare { question: blank.into(), task: Some(2) }));
+        }
+        assert!(hub.flares.is_empty());
+        assert!(logged(&hub).is_empty(), "a blank Flare is not logged either");
+        // Editing a sent Flare cannot blank its question.
+        hub.handle(s, ClientMsg::Flare { question: "blank page".into(), task: None });
+        hub.handle(s, ClientMsg::Flare { question: " ".into(), task: None });
+        assert_eq!(hub.flares[0].question, "blank page");
     }
 
     #[test]
@@ -1643,7 +1786,7 @@ mod tests {
         assert!(log_in(&mut hub, front, &mut r1, "K7Q-4MZ"));
         assert!(log_in_as(&mut hub, back, &mut r2, "Back", "K7Q-4MZ"));
         hub.handle(s, ClientMsg::HelloStudent { pc: 12 });
-        hub.handle(s, ClientMsg::Flare { question: "".into(), task: None });
+        hub.handle(s, ClientMsg::Flare { question: "stuck".into(), task: None });
         let id = hub.flares[0].id;
         hub.handle(front, ClientMsg::Claim { id });
         hub.handle(back, ClientMsg::Claim { id });
@@ -1838,7 +1981,7 @@ mod tests {
         // Front takes a second Flare but cannot look at two screens at once.
         let (s9, _rx) = connect_from(&mut lab.hub, "192.168.1.9");
         lab.hub.handle(s9, ClientMsg::HelloStudent { pc: 9 });
-        lab.hub.handle(s9, ClientMsg::Flare { question: "".into(), task: None });
+        lab.hub.handle(s9, ClientMsg::Flare { question: "stuck".into(), task: None });
         let second = lab.hub.flares[1].id;
         lab.hub.handle(lab.front, ClientMsg::Claim { id: second });
         lab.clear();
@@ -1846,6 +1989,145 @@ mod tests {
         let refused = of_type(&mut lab.front_rx, "beam_state");
         assert!(refused[0]["reason"].as_str().unwrap().contains("another screen"));
         assert_eq!(lab.hub.beams.len(), 1);
+    }
+
+    // ----- Beam control -----
+
+    impl BeamLab {
+        /// Front views PC 7, asks for control and the student answers.
+        fn start_control(&mut self, allow: bool) {
+            self.start(true);
+            self.hub.handle(self.front, ClientMsg::BeamControlRequest { id: self.id });
+            self.hub.handle(self.student, ClientMsg::BeamControlAnswer { allow });
+        }
+
+        fn input(&mut self, from: u64, input: Input) {
+            self.hub.handle(from, ClientMsg::BeamInput { id: self.id, input });
+        }
+    }
+
+    fn a_click() -> Input {
+        Input::Button { button: crate::control::MouseButton::Left, down: true, x: 0.5, y: 0.5 }
+    }
+
+    #[test]
+    fn control_needs_its_own_yes_after_viewing() {
+        let mut lab = beam_lab();
+        let id = lab.id;
+        // Not before the screen is shared.
+        lab.hub.handle(lab.front, ClientMsg::BeamRequest { id });
+        lab.hub.handle(lab.front, ClientMsg::BeamControlRequest { id });
+        assert!(of_type(&mut lab.student_rx, "beam_control_ask").is_empty());
+        lab.hub.handle(lab.student, ClientMsg::BeamAnswer { allow: true });
+        lab.clear();
+
+        // Viewing does not allow control: input goes nowhere.
+        lab.input(lab.front, a_click());
+        assert!(of_type(&mut lab.student_rx, "beam_input").is_empty());
+
+        // The other assistant cannot ask; the one viewing can.
+        lab.hub.handle(lab.back, ClientMsg::BeamControlRequest { id });
+        assert!(of_type(&mut lab.student_rx, "beam_control_ask").is_empty());
+        lab.hub.handle(lab.front, ClientMsg::BeamControlRequest { id });
+        assert_eq!(of_type(&mut lab.student_rx, "beam_control_ask")[0]["assistant"], "Front");
+        assert_eq!(of_type(&mut lab.front_rx, "beam_control")[0]["state"], "asking");
+        // Still nothing while the student has not answered.
+        lab.input(lab.front, a_click());
+        assert!(of_type(&mut lab.student_rx, "beam_input").is_empty());
+
+        lab.hub.handle(lab.student, ClientMsg::BeamControlAnswer { allow: true });
+        let on = of_type(&mut lab.front_rx, "beam_control");
+        assert_eq!(on[0]["state"], "on");
+        assert_eq!(on[0]["same_pc"], false, "the student is on another computer");
+        assert_eq!(lab.hub.logbook.as_ref().unwrap().beam_controls(id), 1);
+        lab.input(lab.front, a_click());
+        let got = of_type(&mut lab.student_rx, "beam_input");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["input"], json!({ "kind": "button", "button": "left", "down": true, "x": 0.5, "y": 0.5 }));
+    }
+
+    #[test]
+    fn a_student_who_says_no_to_control_is_still_only_viewed() {
+        let mut lab = beam_lab();
+        lab.start_control(false);
+        let refused = of_type(&mut lab.front_rx, "beam_control");
+        assert_eq!(refused.last().unwrap()["state"], "off");
+        assert!(lab.hub.beams[0].viewing, "the screen stays shared");
+        assert_eq!(lab.hub.logbook.as_ref().unwrap().beam_controls(lab.id), 0);
+        lab.input(lab.front, a_click());
+        assert!(of_type(&mut lab.student_rx, "beam_input").is_empty());
+        // An answer nobody asked for changes nothing.
+        lab.hub.handle(lab.student, ClientMsg::BeamControlAnswer { allow: true });
+        assert_eq!(lab.hub.beams[0].control, Control::Off);
+    }
+
+    #[test]
+    fn only_the_assistant_in_control_reaches_the_student() {
+        let mut lab = beam_lab();
+        lab.start_control(true);
+        lab.clear();
+        // Not the other assistant, not another student, not for another Flare.
+        lab.input(lab.back, a_click());
+        let (other, _rx) = connect_from(&mut lab.hub, "192.168.1.9");
+        lab.hub.handle(other, ClientMsg::HelloStudent { pc: 9 });
+        lab.input(other, a_click());
+        lab.hub.handle(lab.front, ClientMsg::BeamInput { id: lab.id + 1, input: a_click() });
+        // Not events that make no sense.
+        lab.input(lab.front, Input::Move { x: 3.0, y: 0.5 });
+        lab.input(lab.front, Input::Key { code: "NotAKey".into(), down: true });
+        assert!(of_type(&mut lab.student_rx, "beam_input").is_empty());
+        lab.input(lab.front, Input::Key { code: "KeyA".into(), down: true });
+        assert_eq!(of_type(&mut lab.student_rx, "beam_input").len(), 1);
+    }
+
+    #[test]
+    fn either_side_can_give_back_control_and_the_screen_stays_shared() {
+        for student_stops in [true, false] {
+            let mut lab = beam_lab();
+            lab.start_control(true);
+            lab.clear();
+            if student_stops {
+                lab.hub.handle(lab.student, ClientMsg::BeamControlStop { id: None });
+            } else {
+                lab.hub.handle(lab.front, ClientMsg::BeamControlStop { id: Some(lab.id) });
+            }
+            assert_eq!(of_type(&mut lab.student_rx, "beam_control_end").len(), 1);
+            let state = of_type(&mut lab.front_rx, "beam_control");
+            assert_eq!(state[0]["state"], "off");
+            assert!(lab.hub.beams[0].viewing && lab.hub.beams[0].control == Control::Off);
+            lab.input(lab.front, a_click());
+            assert!(of_type(&mut lab.student_rx, "beam_input").is_empty());
+            // Asking again needs a new yes.
+            lab.hub.handle(lab.front, ClientMsg::BeamControlRequest { id: lab.id });
+            assert_eq!(of_type(&mut lab.student_rx, "beam_control_ask").len(), 1);
+        }
+    }
+
+    #[test]
+    fn control_on_the_assistants_own_computer_is_flagged() {
+        let mut lab = beam_lab();
+        let (s9, mut s9_rx) = connect(&mut lab.hub); // 127.0.0.1, like the assistants
+        lab.hub.handle(s9, ClientMsg::HelloStudent { pc: 9 });
+        lab.hub.handle(s9, ClientMsg::Flare { question: "stuck".into(), task: None });
+        let id = lab.hub.flares[1].id;
+        lab.hub.handle(lab.back, ClientMsg::Claim { id });
+        lab.hub.handle(lab.back, ClientMsg::BeamRequest { id });
+        lab.hub.handle(s9, ClientMsg::BeamAnswer { allow: true });
+        lab.hub.handle(lab.back, ClientMsg::BeamControlRequest { id });
+        lab.hub.handle(s9, ClientMsg::BeamControlAnswer { allow: true });
+        inbox(&mut s9_rx);
+        assert_eq!(of_type(&mut lab.back_rx, "beam_control").last().unwrap()["same_pc"], true);
+    }
+
+    #[test]
+    fn control_ends_with_the_beam() {
+        let mut lab = beam_lab();
+        lab.start_control(true);
+        lab.hub.handle(lab.front, ClientMsg::Resolve { id: lab.id });
+        assert!(lab.hub.beams.is_empty());
+        assert_eq!(of_type(&mut lab.student_rx, "beam_end").len(), 1);
+        lab.input(lab.front, a_click());
+        assert!(of_type(&mut lab.student_rx, "beam_input").is_empty());
     }
 
     #[test]

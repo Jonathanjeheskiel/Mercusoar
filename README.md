@@ -62,20 +62,20 @@ Mercusoar is a Windows desktop app that runs on every lab PC. It turns the raise
 
 | 1. Ask privately | 2. Get help in a fair order | 3. Learn together |
 |---|---|---|
-| <img src="docs/images/student-send-flare.png" width="270" alt="Student screen with one Send a Flare button and an optional question"> | <img src="docs/images/assistant-console.png" width="270" alt="Assistant console with the Lab Chart and the queue"> | <img src="docs/images/projector-view.png" width="270" alt="Projector view showing only the question, without the PC number"> |
-| PC 14 sends a Flare with an optional question. Classmates see nothing. | The Flare lights up on the Lab Chart, and one assistant claims it. | A repeated question goes on the projector, without its PC number. |
+| <img src="docs/images/student-send-flare.png" width="270" alt="Student screen with one Send a Flare button and a question box"> | <img src="docs/images/assistant-console.png" width="270" alt="Assistant console with the Lab Chart and the queue"> | <img src="docs/images/projector-view.png" width="270" alt="Projector view showing only the question, without the PC number"> |
+| PC 14 sends a Flare with a short question. Classmates see nothing. | The Flare lights up on the Lab Chart, and one assistant claims it. | A repeated question goes on the projector, without its PC number. |
 
 *Screenshots from the working app, with simulated students.*
 
 | | Student PC | Lab assistant PC |
 |---|---|---|
 | **Sees** | Their own Flare, their place in line, who is coming | The Lab Chart, the queue and every Flare's question |
-| **Does** | Sends a Flare (one click plus an optional short question), or cancels it | Claims a Flare, resolves it, releases it, or explains it at the front |
+| **Does** | Sends a Flare (a short question, then one click), or cancels it | Claims a Flare, resolves it, releases it, or explains it at the front |
 | **Never sees** | Other students or their Flares | — |
 
 ### Features in this prototype
 
-- **Anonymous Flare.** One button plus an optional question of up to 200 characters and an optional task number (1 to 30). Nothing appears on any other student's screen.
+- **Anonymous Flare.** A short question of up to 200 characters, an optional task number (1 to 30), and one button. The question is required, so the assistant knows what the problem is before walking over; the hub ignores a Flare without one. Nothing appears on any other student's screen.
 - **Lab Chart.** A live map of the room's 40 seats. A seat pulses amber while its Flare is waiting and turns teal once an assistant has claimed it.
 - **Fair queue.** Flares are first-come, first-served. Each one shows how long it has been waiting, and each student sees their own place in line.
 - **Two assistants, no double work.** An assistant claims a Flare with "I'll take it", and the other assistant sees that it is taken.
@@ -83,7 +83,8 @@ Mercusoar is a Windows desktop app that runs on every lab PC. It turns the raise
 - **Assistant lock.** The assistant view needs a passcode that changes every session. A PC that guesses wrong too many times is locked out.
 - **Encrypted connections.** Every connection between a lab PC and the hub uses TLS 1.3, so another laptop on the same Wi-Fi cannot read Flares, PC numbers or the passcode. The passcode itself is never sent, an assistant's app refuses a fake hub, and lab PCs with the hub's fingerprint in their config refuse one too.
 - **Lab config file.** Each lab PC can be fixed to its role and PC number, so students can't pick the assistant role.
-- **Beam (view only).** The assistant who took a Flare can ask to see that student's screen. Nothing is shown until the student presses **Allow**. While the screen is shared, the student's window becomes a small bar on top of everything with a **Stop** button. The assistant sees the screen live and sharp enough to read code (Fit, 100% or 150%), and can send short hints that only that student sees. Screens are never saved. Remote control is not built yet.
+- **Beam.** The assistant who took a Flare can ask to see that student's screen. Nothing is shown until the student presses **Allow**. While the screen is shared, the student's window becomes a small bar on top of everything with a **Stop** button; the student can **Minimize** it to a small strip that keeps Stop. The assistant sees the screen live (up to 10 pictures a second) and sharp enough to read code (Fit, 100% or 150%), can send short hints that only that student sees, and can **Minimize** the view to a live thumbnail in the corner while working the queue. Screens are never saved.
+- **Beam control.** While viewing, the assistant can press **Request control**. Only after a second **Allow control** from the student do the assistant's clicks, scrolling and keys on the shared screen go to the student's PC. The student can press **Stop control** (the screen stays shared) or **Stop** at any time, and the assistant can **Give back control**.
 - **Logbook.** The hub PC records every Flare in a local SQLite file: its task, when it was sent, claimed and closed, how it ended, and how often it was shown at the front and how often its screen was viewed. The Front assistant exports it as a CSV file with one click.
 
 ### What makes it different
@@ -94,7 +95,7 @@ A help button on its own is not new. Classroom suites such as Veyon, NetSupport 
 |---|---|---|
 | **Private by default** | ✅ Built | Students receive only their own Flare; only assistants see PC numbers. |
 | **Fair by default** | ✅ Built | Oldest Flare first; only the assistant who claimed a Flare can resolve it. |
-| **Consent before access** | ✅ Built (view) | The screen is shown only after the student presses Allow, with a Stop bar on screen the whole time. Control, with a second approval, is next. |
+| **Consent before access** | ✅ Built | The screen is shown only after the student presses Allow, with a Stop bar on screen the whole time. Control needs a second Allow and has its own Stop. |
 | **Local only** | ✅ Built | Every message stays on the lab network. |
 
 ### Roadmap
@@ -107,7 +108,8 @@ A help button on its own is not new. Classroom suites such as Veyon, NetSupport 
 | ✅ Built | **Hub fingerprint** in the lab config, so student PCs also refuse a fake hub |
 | ✅ Built | **Windows installer** built and published by GitHub Actions for every release |
 | ✅ Built | **Beam (view only)**: after a Flare, the assistant who took it can ask to see that student's screen and send private hints. Nothing is shown until the student presses Allow, and a bar with a Stop button stays on screen |
-| 🔜 Next | **Beam control**: the assistant may also click and type on the student's PC, only after a second approval, with its own Stop |
+| ✅ Built | **Beam control**: the assistant may also click and type on the student's PC, only after a second approval, with its own Stop |
+| ✅ Built | **v0.4.0**: a question is required, Beam is about 5 times faster (up to 10 pictures a second), both Beam views can be minimized, and simulated students can be added from inside the app for a demo |
 | ✅ Built | **Confirm before cancel and release**: cancelling a Flare or releasing one asks first, in place, with the safe choice focused, so a misclick can't lose a student's place in line |
 | ✅ Built | **Logbook v0**: every Flare recorded in SQLite on the hub PC (task, wait and help times, outcome, times shown at the front), exported as CSV |
 | 🔜 Next | **Session summary** from the Logbook (FD2): Flares per task, waiting times and the questions shown at the front most, so assistants and course coordinators see which tasks students struggle with |
@@ -155,14 +157,15 @@ The app keeps the night-sea look of the lighthouse logo. **Amber** is kept for F
 - The **hub** is a small WebSocket server written in Rust. It runs inside the Front assistant's app, so nothing else needs to be installed.
 - The hub sends each student **only their own Flare**. Only assistants receive the queue and the PC numbers.
 - The hub only uses the lab's local network. Nothing goes to the internet.
-- **Beam:** the assistant asks the hub to see the screen of a Flare they claimed. The hub checks that, asks that student's PC, and forwards screen frames only after the student pressed Allow, only to that one assistant, at most 6 a second. The student's PC captures its main screen about twice a second, scales it to at most 1920 pixels wide and sends it as a JPEG (at most 512 KB) over the same encrypted connection. Frames are kept only in memory to be shown and are never written to disk, on any PC. A Beam ends when either side presses Stop or disconnects, or when the Flare is resolved, released or cancelled.
+- **Beam:** the assistant asks the hub to see the screen of a Flare they claimed. The hub checks that, asks that student's PC, and forwards screen frames only after the student pressed Allow, only to that one assistant, at most 15 a second. The student's PC captures its main screen up to 10 times a second, scales it to at most 1920 pixels wide and sends it as a JPEG (at most 512 KB) over the same encrypted connection. A picture that has not changed is not sent again (except once a second), so a still screen costs almost nothing on the network. Frames are kept only in memory to be shown and are never written to disk, on any PC. A Beam ends when either side presses Stop or disconnects, or when the Flare is resolved, released or cancelled.
+- **Beam control:** the assistant's app sends each click, scroll and key as a small `beam_input` message, with positions as fractions of the shared screen. The hub passes them on only from the assistant viewing that screen, only after the student's second Allow, and only events that make sense (on the screen, known keys); it drops anything over 120 a second. The student's app applies them in Rust with Windows `SendInput`, only while its own Allow control stands, and never shows them to the page. When control ends, any key or button still held is let go. Windows does not let a normal app type into admin windows (UAC), so those stay out of reach.
 - **Logbook:** the hub writes each Flare to `%APPDATA%\id.mercusoar.app\logbook.db` (SQLite) on the hub PC as it happens, so a crash loses nothing. Every hub session is kept apart, because Flare numbers start again at 1. If the file cannot be opened, the hub keeps working without it and the Front assistant's screen says so.
 - **Encryption:** each lab PC's connection to the hub uses TLS 1.3. The hub signs with its own key, saved on the hub PC (`%APPDATA%\id.mercusoar.app\hub-key.der`), so its fingerprint stays the same from session to session. The app opens the connection from Rust, not from the web page, because a web view refuses a certificate made by the hub itself. An assistant never sends the passcode. The app and the hub run SPAKE2 (RFC 9382), a login made for short passwords, mixed with that one TLS session (RFC 9266 channel binding). Each side only learns whether the other knows the same passcode. Someone pretending to be the hub or an assistant gets one guess per login and nothing to try more guesses on later, and every guess counts toward the lockout. The hub proves it knows the passcode first, so an assistant's app refuses a fake hub. The hub accepts unencrypted connections only from its own PC (127.0.0.1), where the traffic never leaves the computer; `npm run demo` uses that.
 - **Checking the hub (fingerprint pinning):** a lab has no certificate authority and students have no passcode, so the lab config carries the hub's fingerprint instead (`hub_fingerprint`, see below). A PC with it checks the hub's key during the TLS handshake and refuses any other hub before it sends anything, even its PC number. This also makes finding the hub automatically safe. A PC **without** `hub_fingerprint` (developer laptops) accepts any hub, so someone who actively intercepts the network (for example by ARP spoofing) could read or change that student's own Flare. Assistants are protected either way, because their login checks the hub.
 - **Finding the hub:** when a student opens Mercusoar, it asks the local network "is there a Mercusoar hub?" (a small UDP broadcast on port **47801**). The hub answers, and the student joins it. Only the hub PC listens for this question, so student PCs need no firewall change.
 - If **more than one** hub answers, Mercusoar does not join automatically. It lists the addresses and asks the student to check with the assistant, because a classmate could run a fake hub. On real lab PCs, set `hub_address` in the lab config: then Mercusoar never searches.
 
-**Tech stack:** [Tauri 2](https://tauri.app) (Rust) · React 19 + TypeScript · Vite · tokio + tokio-tungstenite (WebSocket) · rustls + ring (TLS) · spake2 (assistant login) · rusqlite (SQLite Logbook) · xcap + image (Beam screen capture and JPEG)
+**Tech stack:** [Tauri 2](https://tauri.app) (Rust) · React 19 + TypeScript · Vite · tokio + tokio-tungstenite (WebSocket) · rustls + ring (TLS) · spake2 (assistant login) · rusqlite (SQLite Logbook) · xcap + image (Beam screen capture and JPEG) · windows-sys `SendInput` (Beam control)
 
 ---
 
@@ -212,6 +215,14 @@ Run these from the `app` folder.
 
 ## Using Mercusoar
 
+### For a pitch or demo
+
+Use the **installed app** (or `mercusoar.exe` from `npm run build:exe`), not `npm start`. The compiled app starts in a second, needs no terminal and no Node.js, and is the version students would get.
+
+1. Start Mercusoar as **Lab assistant → Front (PC 1)** with **Host the hub on this PC** ticked.
+2. In the strip at the top, click **Add 5 simulated students**. Five simulated PCs join and send Flares a second and a half apart. Click it again for more (up to 12), and **Remove simulated students** to take them and their Flares away. They are test data and are also written to the Logbook.
+3. For Beam, open Mercusoar a second time (or on a second laptop) as a real student: simulated students cannot share a screen. Show **Beam control** with the student on a second laptop: on one laptop, the assistant's pointer and the controlled pointer are the same one.
+
 ### On one laptop (to try it out)
 
 1. Run **`npm start`**. The window shows "Looking for the lab hub…". Click **Lab assistant, or type the address by hand**, choose **Lab assistant**, then **Front (PC 1)**, keep **"Host the hub on this PC"** ticked, and click **Start**.
@@ -219,8 +230,9 @@ Run these from the `app` folder.
 2. In a second terminal, run **`npm run window`**. It finds the hub by itself and shows **Hub found**. Enter a PC number (for example **7**) and click **Join**.
 3. In the student window, type a question and click **Send a Flare**. PC 7 lights up on the assistant's Lab Chart.
 4. In the assistant window, click **I'll take it**, then **Resolved**. The student sees each step.
-5. To try Beam, send another Flare, click **I'll take it**, then **See screen**. The student window comes to the front and asks; click **Allow**. It turns into a bar at the top of the screen, and the assistant sees the screen. On one laptop the bar may cover the top of the assistant window: move that window down.
-6. Optional: run **`npm run demo`** in a third terminal to fill the lab with simulated Flares.
+5. To try Beam, send another Flare, click **I'll take it**, then **See screen**. The student window comes to the front and asks; click **Allow**. It turns into a bar at the top of the screen, and the assistant sees the screen. On one laptop the bar may cover the top of the assistant window: move that window down, or press **Minimize** on the bar.
+6. To try Beam control, click **Request control** in the assistant's view, then **Allow control** on the student's bar. Press **Stop control** or **Give back control** to end it. On one laptop the picture shows your own screen, so moving over it moves your own pointer, and the assistant's view says so: show control on two laptops.
+7. Optional: click **Add 5 simulated students** on the assistant screen, or run **`npm run demo`** in a third terminal, to fill the lab with simulated Flares.
 
 ### On two laptops (same Wi-Fi or phone hotspot)
 
@@ -262,7 +274,7 @@ The Logbook lives only on the hub PC (the Front assistant's laptop). After each 
 
 1. On the Front assistant's screen, click **Export Logbook (CSV)** in the strip at the top.
 2. It saves `Documents\Mercusoar\logbook-YYYY-MM-DD-HHMM.csv` and shows the path. Click **Copy path** to find it.
-3. Open it in Excel or Google Sheets. Each row is one Flare, with one column per field: session start, flare id, PC, task, question, sent, claimed, claimed by, times released, closed, outcome (`open`, `resolved` or `cancelled`), seconds to claim, seconds to resolve, times shown at the front, and times screen viewed (Beam).
+3. Open it in Excel or Google Sheets. Each row is one Flare, with one column per field: session start, flare id, PC, task, question, sent, claimed, claimed by, times released, closed, outcome (`open`, `resolved` or `cancelled`), seconds to claim, seconds to resolve, times shown at the front, times screen viewed (Beam), and times controlled (Beam control).
 
 Each export holds **every** session so far, so the newest file is all you need. Flares still `open` were not closed before the hub stopped. Rows from `npm run demo` are simulated, so start the real session after the demo, or remove those rows.
 
@@ -283,6 +295,9 @@ Each export holds **every** session so far, so the newest file is all you need. 
 | **See screen** is greyed out | It only works on a Flare **you** took, while that PC is online, and for one screen at a time. Stop the other Beam first. |
 | Beam: "The student said no" | The student pressed No thanks. Walk over, or ask again later. |
 | Beam shows an old picture or none | The student's PC may be showing a Windows admin prompt (UAC), which cannot be captured. It continues once the prompt is closed. |
+| **Request control** is missing | It appears only while you are viewing the screen. |
+| Beam control: keys do nothing | Click the student's screen first: keys go to it only while it has focus (a teal outline). Windows also blocks typing into admin windows (UAC) and apps run as administrator. |
+| "Send a Flare" shows "Type a few words…" | A question is required. Type what you are stuck on. |
 
 ---
 
@@ -303,6 +318,8 @@ app/
 │       ├── discovery.rs     Finding the hub on the network (with tests)
 │       ├── logbook.rs       The Logbook: every Flare in SQLite, CSV export (with tests)
 │       ├── beam.rs          Beam on the student PC: screen capture and JPEG frames (with tests)
+│       ├── control.rs       Beam control on the student PC: checks and applies clicks and keys (with tests)
+│       ├── demo.rs          Simulated students started from the hub PC's app, for demos (test data only)
 │       └── lib.rs           Tauri commands and the lab config loader
 └── scripts/demo-students.mjs   Simulated students for demos (test data only)
 ```
@@ -310,12 +327,12 @@ app/
 ## Privacy and honesty notes
 
 - **Anonymous to classmates:** no student ever receives another student's PC number or question.
-- **Minimal data:** a Flare holds only a PC number, an optional task number and question, when it was sent and which assistant seat (Front or Back) claimed it. There are no names, accounts or student IDs.
-- **Beam:** a student's screen is shown only after they press Allow, only to the assistant who took their Flare, and only until either side presses Stop. Mercusoar never saves it, and the hub only passes it on. The Logbook counts how often a screen was viewed, nothing more.
+- **Minimal data:** a Flare holds only a PC number, its question, an optional task number, when it was sent and which assistant seat (Front or Back) claimed it. There are no names, accounts or student IDs.
+- **Beam:** a student's screen is shown only after they press Allow, only to the assistant who took their Flare, and only until either side presses Stop. Mercusoar never saves it, and the hub only passes it on. Control needs a second Allow and ends with Stop control. The Logbook counts how often a screen was viewed and controlled, nothing more.
 - **Logbook:** the same fields are kept in the Logbook on the hub PC only, and only that PC can export them. Student PCs keep nothing. The PC number and the question text are in the file, so treat an export like other class records, and remove the question column before sharing it outside the teaching team.
-- **Tested:** all 72 automated tests pass (`npm test`), including one that relays the traffic through a recording proxy and checks that no passcode or question can be read from it, and two that put a fake hub in the middle and check that it is refused. The full flow from Flare to claim, resolve and projector has run on a team laptop with simulated students. The Logbook has run the same way: simulated Flares with task numbers were claimed, shown at the front and resolved, and the exported CSV held the right times and outcomes. Beam has run on one laptop with two windows: refusing, allowing, the live screen readable at 100%, a hint, and ending it with Stop and with Resolved; the export counted the two views. Finding the hub automatically has been tested on one laptop; a test across two laptops on a phone hotspot is next.
-- **Simulated data:** `npm run demo` creates fake students. Any demo that uses it is labeled as simulated.
-- **Prototype:** Mercusoar has not been tested with real students in a lab yet. The Logbook records and exports Flares; its session summary (FD2) is planned but not built. Beam can view a screen; remote control is planned but not built.
+- **Tested:** all 85 automated tests pass (`npm test`), including one that relays the traffic through a recording proxy and checks that no passcode or question can be read from it, and two that put a fake hub in the middle and check that it is refused. The full flow from Flare to claim, resolve and projector has run on a team laptop with simulated students. The Logbook has run the same way: simulated Flares with task numbers were claimed, shown at the front and resolved, and the exported CSV held the right times and outcomes. Beam has run on one laptop with two windows: refusing, allowing, the live screen readable at 100%, a hint, and ending it with Stop and with Resolved; the export counted the two views. Finding the hub automatically has been tested on one laptop; a test across two laptops on a phone hotspot is next.
+- **Simulated data:** `npm run demo` and **Add 5 simulated students** create fake students. Any demo that uses it is labeled as simulated.
+- **Prototype:** Mercusoar has not been tested with real students in a lab yet. The Logbook records and exports Flares; its session summary (FD2) is planned but not built. Beam can view and, with a second approval, control a screen.
 
 ## AI assistance
 

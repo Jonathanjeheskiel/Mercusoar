@@ -1,5 +1,7 @@
 mod beam;
 mod client;
+mod control;
+mod demo;
 mod discovery;
 mod hub;
 mod logbook;
@@ -77,6 +79,29 @@ async fn start_hub(app: tauri::AppHandle) -> Result<HubInfo, String> {
     })
 }
 
+/// Adds `count` simulated students (test data) to the hub on this PC, on
+/// free PCs not in `avoid`. Only on the PC that hosts the hub. Returns every
+/// simulated PC.
+#[tauri::command]
+async fn demo_start(count: usize, avoid: Vec<u32>) -> Result<Vec<u32>, String> {
+    if HUB.lock().await.is_none() {
+        return Err("Simulated students can only be added on the PC that hosts the hub.".into());
+    }
+    demo::start(count, &avoid)
+}
+
+/// Removes every simulated student and cancels their Flares.
+#[tauri::command]
+fn demo_stop() -> usize {
+    demo::stop()
+}
+
+/// PCs that simulated students use now (they outlive a page reload).
+#[tauri::command]
+fn demo_pcs() -> Vec<u32> {
+    demo::pcs()
+}
+
 #[derive(Serialize)]
 struct LogbookExport {
     /// Where the CSV was saved.
@@ -150,6 +175,14 @@ fn beam_stop() {
     beam::stop();
 }
 
+/// Beam control on this PC: `on` after the student allowed the assistant to
+/// click and type over hub connection `id`, `off` when control ends. Input
+/// from the hub is applied only between the two (see control.rs).
+#[tauri::command]
+fn beam_control(id: u64, on: bool) {
+    if on { control::allow(id) } else { control::stop() }
+}
+
 /// An assistant asked to see this screen: bring the window forward (the
 /// student is probably in their code editor) and flash it in the taskbar.
 #[tauri::command]
@@ -167,19 +200,22 @@ struct BeforeBar {
 }
 static BEFORE_BAR: std::sync::Mutex<Option<BeforeBar>> = std::sync::Mutex::new(None);
 
-/// Size of the Beam bar, in logical pixels.
-const BAR_WIDTH: f64 = 620.0;
-const BAR_HEIGHT: f64 = 190.0;
+/// Size of the Beam bar, in logical pixels: room for a hint or the control
+/// question. The minimized bar only holds the status and its buttons.
+const BAR_SIZE: (f64, f64) = (620.0, 220.0);
+const MINI_BAR_SIZE: (f64, f64) = (420.0, 76.0);
 
 /// While a Beam is on, the window becomes a small bar at the top of the
 /// screen that stays above other windows, so the student always sees that
-/// their screen is shared and can press Stop. `on: false` puts it back.
+/// their screen is shared and can press Stop. `compact` makes it smaller still
+/// (the student minimized it); Stop stays on it. `on: false` puts it back.
 #[tauri::command]
-fn beam_bar(window: tauri::Window, on: bool) -> Result<(), String> {
-    if on { bar_on(&window) } else { bar_off(&window) }.map_err(|e| format!("could not resize the window: {e}"))
+fn beam_bar(window: tauri::Window, on: bool, compact: Option<bool>) -> Result<(), String> {
+    let size = if compact.unwrap_or(false) { MINI_BAR_SIZE } else { BAR_SIZE };
+    if on { bar_on(&window, size) } else { bar_off(&window) }.map_err(|e| format!("could not resize the window: {e}"))
 }
 
-fn bar_on(window: &tauri::Window) -> tauri::Result<()> {
+fn bar_on(window: &tauri::Window, (width, height): (f64, f64)) -> tauri::Result<()> {
     let mut before = BEFORE_BAR.lock().unwrap_or_else(|e| e.into_inner());
     if before.is_none() {
         let maximized = window.is_maximized()?;
@@ -190,7 +226,7 @@ fn bar_on(window: &tauri::Window) -> tauri::Result<()> {
     }
     window.set_minimizable(false)?;
     window.set_always_on_top(true)?;
-    window.set_size(tauri::LogicalSize::new(BAR_WIDTH, BAR_HEIGHT))?;
+    window.set_size(tauri::LogicalSize::new(width, height))?;
     // Top middle of the screen the window is on.
     if let Some(monitor) = window.current_monitor()? {
         let width = window.outer_size()?.width as i32;
@@ -292,10 +328,11 @@ pub fn run() {
                 client::close_all_of(webview.label());
                 // The new page knows nothing of a Beam: end it and restore the window.
                 beam::stop();
+                control::stop();
                 let _ = bar_off(&webview.window());
             }
         })
-        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook, beam_start, beam_stop, beam_bar, beam_attention])
+        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook, beam_start, beam_stop, beam_bar, beam_attention, beam_control, demo_start, demo_stop, demo_pcs])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

@@ -36,6 +36,11 @@ base64 = "0.23"
 xcap = "0.10.0"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
+# Beam control: SendInput, to click and type for the assistant (control.rs).
+# Microsoft's own bindings, already used by tokio and tauri.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
@@ -45,7 +50,7 @@ opt-level = 3
 panic = "abort"
 strip = true
 
-# Beam scales and encodes the screen twice a second. Unoptimized, scaling
+# Beam scales and encodes the screen up to 10 times a second. Unoptimized, scaling
 # alone took over a second per frame in debug builds (npm start), so image
 # is always optimized. beam.rs calls it through DynamicImage for this reason.
 [profile.dev.package.image]

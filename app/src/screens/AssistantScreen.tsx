@@ -61,8 +61,29 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
       .catch(() => setCopied(false)); // the text stays selectable by hand
   }
 
+  // Simulated students for a demo or pitch (hub PC only): their PCs.
+  const [demoPcs, setDemoPcs] = useState<number[]>([]);
+  const [demoError, setDemoError] = useState("");
+
+  function addDemoStudents() {
+    setDemoError("");
+    // Keep away from real students who are online or have a Flare.
+    const avoid = [...new Set([...online, ...flares.map((f) => f.pc)])].filter((pc) => !demoPcs.includes(pc));
+    invoke<number[]>("demo_start", { count: 5, avoid })
+      .then(setDemoPcs)
+      .catch((e) => setDemoError(String(e)));
+  }
+
+  function removeDemoStudents() {
+    setDemoError("");
+    invoke("demo_stop")
+      .then(() => setDemoPcs([]))
+      .catch((e) => setDemoError(String(e)));
+  }
+
   useEffect(() => {
     if (!hostHub) return;
+    invoke<number[]>("demo_pcs").then(setDemoPcs).catch(() => undefined);
     invoke<HubInfo>("start_hub")
       .then(setHubInfo)
       .catch((e) => setHubError(String(e)));
@@ -87,8 +108,19 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
       clockOffset.current = msg.now_ms - Date.now();
     }
     if (msg.type === "beam_state") {
-      setBeam((b) => (b && b.id === msg.id ? { ...b, state: msg.state, reason: msg.reason } : b));
+      setBeam((b) =>
+        b && b.id === msg.id
+          ? { ...b, state: msg.state, reason: msg.reason, ...(msg.state !== "viewing" && { control: "off" as const }) }
+          : b,
+      );
       if (msg.state !== "viewing") setFrame(null);
+    }
+    if (msg.type === "beam_control") {
+      setBeam((b) =>
+        b && b.id === msg.id
+          ? { ...b, control: msg.state, controlReason: msg.reason, samePc: msg.same_pc ?? false }
+          : b,
+      );
     }
   }
 
@@ -104,7 +136,7 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
     if (status !== "connected") {
       setBeam((b) =>
         b && (b.state === "asking" || b.state === "viewing")
-          ? { ...b, state: "ended", reason: "The connection to the hub was lost." }
+          ? { ...b, state: "ended", reason: "The connection to the hub was lost.", control: "off" }
           : b,
       );
       setFrame(null);
@@ -115,7 +147,7 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
 
   function startBeam(f: Flare) {
     setFrame(null);
-    setBeam({ id: f.id, pc: f.pc, task: f.task, state: "asking", reason: null });
+    setBeam({ id: f.id, pc: f.pc, task: f.task, state: "asking", reason: null, control: "off", controlReason: null, samePc: false });
     send({ type: "beam_request", id: f.id });
   }
 
@@ -207,6 +239,30 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
             )}
             {exportError && <span className="error">Could not export: {exportError}</span>}
           </div>
+          <div className="logbook-strip">
+            {demoPcs.length > 0 ? (
+              <>
+                <span>
+                  Simulated students on PC {demoPcs.slice().sort((a, b) => a - b).join(", ")}{" "}
+                  <span className="muted">(test data, also in the Logbook)</span>
+                </span>
+                <button className="btn-small" onClick={addDemoStudents} disabled={demoPcs.length >= 12}>
+                  Add 5 more
+                </button>
+                <button className="btn-small" onClick={removeDemoStudents}>
+                  Remove simulated students
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="muted">For a demo: fill the lab with simulated students that send Flares.</span>
+                <button className="btn-small" onClick={addDemoStudents}>
+                  Add 5 simulated students
+                </button>
+              </>
+            )}
+            {demoError && <span className="error">{demoError}</span>}
+          </div>
         </div>
       )}
 
@@ -258,6 +314,12 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
           onHint={(text) => send({ type: "beam_hint", id: beam.id, text })}
           onStop={() => send({ type: "beam_stop", id: beam.id })}
           onResolve={() => send({ type: "resolve", id: beam.id })}
+          onRequestControl={() => {
+            setBeam({ ...beam, controlReason: null });
+            send({ type: "beam_control_request", id: beam.id });
+          }}
+          onStopControl={() => send({ type: "beam_control_stop", id: beam.id })}
+          onInput={(input) => send({ type: "beam_input", id: beam.id, input })}
           onClose={() => {
             setBeam(null);
             setFrame(null);

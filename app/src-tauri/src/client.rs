@@ -6,6 +6,8 @@
 //! with `hub_open`, sends with `hub_send` and closes with `hub_close`;
 //! everything the hub says comes back as `HubEvent`s, in order.
 //! During a Beam, screen frames travel the same connection as binary messages.
+//! Beam control input (`beam_input`) is applied here, in Rust, and never
+//! reaches the page.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -28,7 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::secure::Fingerprint;
-use crate::{hub, secure};
+use crate::{control, hub, secure};
 
 /// Time to reach the hub and finish all handshakes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -133,7 +135,8 @@ fn open_at(
         match connect(addr, hello, pin).await {
             Ok(Connected::Ready(ws)) => {
                 on_event(HubEvent::Open);
-                pump(*ws, rx, &on_event).await;
+                pump(id, *ws, rx, &on_event).await;
+                control::stop_if(id);
             }
             Ok(Connected::Refused(text)) => {
                 on_event(HubEvent::Open);
@@ -282,8 +285,8 @@ async fn log_in(mut ws: Ws, name: String, passcode: &str, binding: &secure::Bind
     }
 }
 
-/// Pass messages both ways until either side closes.
-async fn pump(mut ws: Ws, mut outbox: mpsc::Receiver<Message>, on_event: &(impl Fn(HubEvent) + Sync)) {
+/// Pass messages both ways on connection `id` until either side closes.
+async fn pump(id: u64, mut ws: Ws, mut outbox: mpsc::Receiver<Message>, on_event: &(impl Fn(HubEvent) + Sync)) {
     loop {
         tokio::select! {
             out = outbox.recv() => match out {
@@ -299,7 +302,11 @@ async fn pump(mut ws: Ws, mut outbox: mpsc::Receiver<Message>, on_event: &(impl 
                 }
             },
             msg = ws.next() => match msg {
-                Some(Ok(Message::Text(text))) => on_event(HubEvent::Message { text: text.to_string() }),
+                Some(Ok(Message::Text(text))) => {
+                    if !control::handle_from_hub(id, &text) {
+                        on_event(HubEvent::Message { text: text.to_string() });
+                    }
+                }
                 Some(Ok(Message::Binary(jpeg))) => {
                     on_event(HubEvent::Frame { jpeg: base64::engine::general_purpose::STANDARD.encode(jpeg) });
                 }

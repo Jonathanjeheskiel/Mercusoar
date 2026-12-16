@@ -41,17 +41,19 @@ const SCHEMA: &str = "
                     CHECK (outcome IN ('open', 'resolved', 'cancelled')),
         projected   INTEGER NOT NULL DEFAULT 0,
         beam_views  INTEGER NOT NULL DEFAULT 0,
+        beam_controls INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (session_id, id)
     );
 ";
 
 /// Columns added after v0.2.0, whose Logbook files lack them.
-const ADDED_COLUMNS: &[(&str, &str)] = &[("beam_views", "INTEGER NOT NULL DEFAULT 0")];
+const ADDED_COLUMNS: &[(&str, &str)] =
+    &[("beam_views", "INTEGER NOT NULL DEFAULT 0"), ("beam_controls", "INTEGER NOT NULL DEFAULT 0")];
 
 /// Columns of the exported CSV, in order.
 const CSV_HEADER: &str = "session start,flare id,pc,task,question,sent,claimed,claimed by,times released,\
                           closed,outcome,seconds to claim,seconds to resolve,times shown at the front,\
-                          times screen viewed";
+                          times screen viewed,times controlled";
 
 /// One hub session's Logbook. Flare ids restart at 1 every session, so rows
 /// are keyed by (session, flare id).
@@ -136,6 +138,14 @@ impl Logbook {
         )
     }
 
+    /// The student let the assistant control their PC (Beam control).
+    pub fn beam_controlled(&self, id: u64) -> Result<(), String> {
+        self.run(
+            "UPDATE flares SET beam_controls = beam_controls + 1 WHERE session_id = ?1 AND id = ?2",
+            params![self.session, id as i64],
+        )
+    }
+
     pub fn resolved(&self, id: u64, at_ms: u64) -> Result<(), String> {
         self.close(id, at_ms, "resolved")
     }
@@ -180,6 +190,14 @@ impl Logbook {
             .unwrap()
     }
 
+    /// How often Flare `id`'s PC was controlled, for tests.
+    #[cfg(test)]
+    pub fn beam_controls(&self, id: u64) -> i64 {
+        self.conn
+            .query_row("SELECT beam_controls FROM flares WHERE session_id = ?1 AND id = ?2", params![self.session, id as i64], |r| r.get(0))
+            .unwrap()
+    }
+
     /// Writes every session's Flares to `out` as CSV. Returns how many rows.
     #[cfg(test)]
     pub fn export_csv(&self, out: &Path) -> Result<usize, String> {
@@ -217,15 +235,16 @@ fn write_csv(conn: &Connection, out: &Path) -> Result<usize, String> {
     const LOCAL_TIME: &str = "'%Y-%m-%d %H:%M:%S', ? / 1000.0, 'unixepoch', 'localtime'";
     let time = |col: &str| format!("strftime({})", LOCAL_TIME.replace('?', col));
     // The export opens the file read-only, so a Logbook from an older version
-    // may not have this column yet: it had no Beam, so 0.
+    // may not have these columns yet: it had no Beam, so 0.
     let beam_views = if has_column(conn, "beam_views") { "f.beam_views" } else { "0" };
+    let beam_controls = if has_column(conn, "beam_controls") { "f.beam_controls" } else { "0" };
     let sql = format!(
         "SELECT {session}, f.id, f.pc, f.task, f.question, {sent}, {claimed}, f.claimed_by, f.released,
                 {closed}, f.outcome,
                 CAST(ROUND((f.claimed_ms - f.sent_ms) / 1000.0) AS INTEGER),
                 CASE WHEN f.outcome = 'resolved'
                      THEN CAST(ROUND((f.closed_ms - f.sent_ms) / 1000.0) AS INTEGER) END,
-                f.projected, {beam_views}
+                f.projected, {beam_views}, {beam_controls}
          FROM flares f JOIN sessions s ON s.id = f.session_id
          ORDER BY s.id, f.id",
         session = time("s.started_ms"),
@@ -236,7 +255,7 @@ fn write_csv(conn: &Connection, out: &Path) -> Result<usize, String> {
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("could not read the Logbook: {e}"))?;
     let rows = stmt
         .query_map([], |row| {
-            (0..15)
+            (0..16)
                 .map(|i| {
                     Ok(match row.get_ref(i)? {
                         rusqlite::types::ValueRef::Null => String::new(),
@@ -380,6 +399,7 @@ mod tests {
         log.projected(1).unwrap();
         log.beam_viewed(1).unwrap();
         log.beam_viewed(1).unwrap();
+        log.beam_controlled(1).unwrap();
         log.resolved(1, T0 + 90_000).unwrap();
         log.flare_sent(2, 12, None, "=HYPERLINK(\"x\")", T0 + 5_000).unwrap();
         let out = dir.join("logbook.csv");
@@ -392,10 +412,10 @@ mod tests {
         let first: Vec<&str> = lines[1].split(',').collect();
         assert_eq!(&first[1..4], ["1", "7", "3"]);
         assert!(lines[1].contains("\"why, \"\"this\"\"?\""), "quotes and commas are escaped");
-        assert!(lines[1].ends_with(",resolved,30,90,1,2"), "got {}", lines[1]);
+        assert!(lines[1].ends_with(",resolved,30,90,1,2,1"), "got {}", lines[1]);
         // Not claimed or closed yet: those columns stay empty.
         assert!(lines[2].contains(",\"'=HYPERLINK(\"\"x\"\")\","), "formulas are shown as text: {}", lines[2]);
-        assert!(lines[2].ends_with(",,open,,,0,0"), "got {}", lines[2]);
+        assert!(lines[2].ends_with(",,open,,,0,0,0"), "got {}", lines[2]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -433,8 +453,8 @@ mod tests {
         let out = dir.join("after.csv");
         assert_eq!(export_file(&db, &out).unwrap(), 2);
         let csv = std::fs::read_to_string(&out).unwrap();
-        assert!(csv.lines().any(|l| l.contains("old one") && l.ends_with(",0")));
-        assert!(csv.lines().any(|l| l.contains("new one") && l.ends_with(",1")));
+        assert!(csv.lines().any(|l| l.contains("old one") && l.ends_with(",0,0")));
+        assert!(csv.lines().any(|l| l.contains("new one") && l.ends_with(",1,0")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

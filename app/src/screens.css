@@ -408,6 +408,58 @@ textarea {
 }
 .beam-hint-row .char-count { align-self: center; }
 .btn-small:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-danger { border-color: var(--color-error); color: var(--color-error); }
+.beam-control { color: var(--color-teal); }
+.beam-control-note { margin: 0; font-size: 0.9rem; }
+
+/* Beam control: the screen takes the assistant's clicks and keys. */
+.beam-screen.controlling { cursor: default; }
+.beam-screen.controlling:focus { outline: 2px solid var(--color-teal); outline-offset: -2px; }
+.beam-screen img { user-select: none; }
+
+/* Beam minimized: a live thumbnail in the corner over the Lab Chart, so the
+   queue and its buttons stay usable. */
+.beam-mini {
+  position: fixed;
+  left: var(--space-4);
+  bottom: var(--space-4);
+  z-index: 10;
+  width: 300px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background: var(--color-card);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+.beam-mini-head { margin: 0; display: flex; align-items: baseline; gap: var(--space-2); }
+.beam-mini-head .beam-status { margin-left: auto; }
+.beam-mini-screen {
+  display: flex;
+  aspect-ratio: 16 / 10;
+  padding: 0;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: #000;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  overflow: hidden;
+}
+.beam-mini-screen img { width: 100%; height: 100%; object-fit: contain; }
+.beam-mini-screen .beam-wait { padding: var(--space-3); font-size: 0.85rem; }
+.beam-mini-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
+
+/* Student bar: control asked or on, and minimized. */
+.beam-bar-control { border-color: var(--color-error); }
+.beam-bar-mini { padding: var(--space-2) var(--space-3); justify-content: center; }
+.beam-bar-mini .btn-stop { min-height: 36px; padding: 0 var(--space-4); }
+.beam-control-ask { display: flex; flex-direction: column; gap: var(--space-2); }
+.beam-control-ask p { margin: 0; }
+.beam-control-on { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.beam-control-on .help { margin: 0; }
+.btn-compact { min-height: 40px; font-size: 1rem; padding: 0 var(--space-4); box-shadow: none; }
 
 /* ----- Confirm before an action that can't be undone (cancel a Flare, release it) ----- */
 .confirm-inline {
