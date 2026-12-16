@@ -108,6 +108,7 @@ A help button on its own is not new. Classroom suites such as Veyon, NetSupport 
 | ✅ Built | **Windows installer** built and published by GitHub Actions for every release |
 | ✅ Built | **Beam (view only)**: after a Flare, the assistant who took it can ask to see that student's screen and send private hints. Nothing is shown until the student presses Allow, and a bar with a Stop button stays on screen |
 | 🔜 Next | **Beam control**: the assistant may also click and type on the student's PC, only after a second approval, with its own Stop |
+| ✅ Built | **Confirm before cancel and release**: cancelling a Flare or releasing one asks first, in place, with the safe choice focused, so a misclick can't lose a student's place in line |
 | ✅ Built | **Logbook v0**: every Flare recorded in SQLite on the hub PC (task, wait and help times, outcome, times shown at the front), exported as CSV |
 | 🔜 Next | **Session summary** from the Logbook (FD2): Flares per task, waiting times and the questions shown at the front most, so assistants and course coordinators see which tasks students struggle with |
 | 🔜 Next | Room layouts for every lab, and reconnecting automatically after a restart |

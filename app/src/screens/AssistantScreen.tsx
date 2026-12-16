@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import ConfirmInline from "../components/ConfirmInline";
 import ConnectionBadge from "../components/ConnectionBadge";
 import LabChart from "../components/LabChart";
 import Logo from "../components/Logo";
@@ -293,6 +294,11 @@ function QueueItem(p: ItemProps) {
   const mine = flare.claimed_by === p.mySeat;
   const other = flare.claimed_by !== null && !mine;
   const ref = useRef<HTMLLIElement>(null);
+  const [confirmRelease, setConfirmRelease] = useState(false);
+  // If the Flare stops being ours (resolved elsewhere, cancelled), drop the question.
+  useEffect(() => {
+    if (!mine) setConfirmRelease(false);
+  }, [mine]);
 
   // Clicking a seat on the Lab Chart scrolls to its queue entry.
   useEffect(() => {
@@ -315,10 +321,24 @@ function QueueItem(p: ItemProps) {
         {flare.claimed_by === null && (
           <button className="btn-small btn-amber" onClick={p.onClaim}>I'll take it</button>
         )}
-        {mine && (
+        {mine && confirmRelease && (
+          <ConfirmInline
+            size="small"
+            question={`Release PC ${flare.pc}?`}
+            detail="It goes back to the queue in the same place, and the student sees they're waiting again."
+            keepLabel="Keep helping"
+            confirmLabel="Release"
+            onKeep={() => setConfirmRelease(false)}
+            onConfirm={() => {
+              setConfirmRelease(false);
+              p.onRelease();
+            }}
+          />
+        )}
+        {mine && !confirmRelease && (
           <>
             <button className="btn-small btn-teal" onClick={p.onResolve}>Resolved</button>
-            <button className="btn-small" onClick={p.onRelease}>Release</button>
+            <button className="btn-small" onClick={() => setConfirmRelease(true)}>Release</button>
             <button
               className="btn-small"
               onClick={p.onBeam}
