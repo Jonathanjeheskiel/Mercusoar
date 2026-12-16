@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import ConfirmInline from "../components/ConfirmInline";
 import ConnectionBadge from "../components/ConnectionBadge";
 import Logo from "../components/Logo";
 import { FIRST_TASK, HubMessage, LAST_TASK, MyFlare } from "../protocol";
@@ -236,6 +237,11 @@ function BeamBar({ assistant, hint, onStop }: { assistant: string; hint: string 
 
 function FlareStatus({ flare, onCancel }: { flare: MyFlare; onCancel: () => void }) {
   const helping = flare.claimed_by !== null;
+  const [confirming, setConfirming] = useState(false);
+  // Once an assistant takes the Flare there is nothing to cancel, so drop the question.
+  useEffect(() => {
+    if (helping) setConfirming(false);
+  }, [helping]);
   return (
     <div className="status-block">
       <p className={`status-eyebrow ${helping ? "ok" : "wait"}`}>
@@ -254,11 +260,24 @@ function FlareStatus({ flare, onCancel }: { flare: MyFlare; onCancel: () => void
       ) : (
         <p className="help">No question typed. The assistant will ask you.</p>
       )}
-      {!helping && (
-        <button className="btn-secondary" onClick={onCancel}>
-          Cancel my Flare
-        </button>
-      )}
+      {!helping &&
+        (confirming ? (
+          <ConfirmInline
+            question="Cancel your Flare?"
+            detail={`You'll lose your place in line (#${flare.position}). A new Flare starts at the back.`}
+            keepLabel="Keep my Flare"
+            confirmLabel="Yes, cancel it"
+            onKeep={() => setConfirming(false)}
+            onConfirm={() => {
+              setConfirming(false);
+              onCancel();
+            }}
+          />
+        ) : (
+          <button className="btn-secondary" onClick={() => setConfirming(true)}>
+            Cancel my Flare
+          </button>
+        ))}
     </div>
   );
 }

@@ -408,3 +408,18 @@ textarea {
 }
 .beam-hint-row .char-count { align-self: center; }
 .btn-small:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* ----- Confirm before an action that can't be undone (cancel a Flare, release it) ----- */
+.confirm-inline {
+  display: flex; flex-direction: column; gap: var(--space-2);
+  width: 100%; padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius); background: rgb(255 154 138 / 0.08);
+}
+.confirm-q { margin: 0; font-weight: 600; }
+.confirm-d { margin: 0; color: var(--color-text-muted); font-size: 0.9rem; }
+.confirm-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-1); }
+.confirm-actions .btn-secondary { padding: 0 var(--space-6); }
+.confirm-small { flex-basis: 100%; padding: var(--space-2) var(--space-3); }
+.confirm-small .confirm-d { font-size: 0.8rem; }
+.btn-danger { color: var(--color-error); border-color: rgb(255 154 138 / 0.55); }
+.btn-danger:hover { border-color: var(--color-error); background: rgb(255 154 138 / 0.1); }
