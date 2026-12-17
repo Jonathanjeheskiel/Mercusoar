@@ -42,19 +42,29 @@ A BINUS computer lab has about 40 PCs and two lab assistants ("Blue Jackets"). O
 
 When a student gets stuck, the only way to get help is to raise a hand or call an assistant over, in front of everyone. That causes three problems:
 
-1. **Stuck students stay silent.** In our survey, 36% said they sometimes don't ask even when they are stuck. In the two classes we observed (LA08 and LB08, 60 students), about three in four stuck students stayed silent instead of raising a hand.
-2. **Waiting is invisible.** A student who asks can't see their place in line, and help goes to whoever catches an assistant's eye. 49% of students want to know their place in line.
+1. **Stuck students stay silent.** In our survey of 250 students, 64% said they sometimes choose not to ask even when they are stuck. In the two classes we observed (LA08 and LB08, 60 students), about three in four stuck students stayed silent instead of raising a hand.
+2. **Waiting is invisible.** A student who asks can't see their place in line, and help goes to whoever catches an assistant's eye. 69% of students need to know their place in line to estimate how long they will wait.
 3. **Assistants repeat themselves.** Both assistants we interviewed are called many times per session, often for a question they just answered at another PC.
 
 ### Our evidence
 
 | Source | What we did |
 |---|---|
-| Survey | 45 BINUS Computer Science students, 27 November 2026 |
+| Survey | 250 BINUS Computer Science students in two rounds: 45 on 27 November and 205 from 28 November to 10 December 2026 |
 | Observation | LA08 and LB08, third-semester classes of 30 students each, 27 September to 9 November 2026 |
 | Interviews | Two BINUS lab assistants, 9 November 2026 |
 
-The survey also corrected one of our assumptions: embarrassment holds some students back (22%) but not most, and long waits are uncommon (24%). Silence itself is common, so Mercusoar makes asking effortless for everyone and private for those who need it.
+| Students who agree (4 or 5 out of 5) | Round 1 (n = 45) | Round 2 (n = 205) | Both (n = 250) |
+|---|---|---|---|
+| Sometimes choose not to ask, even when stuck | 36% | 71% | **64%** |
+| Feel embarrassed or uncomfortable asking in front of classmates | 22% | 67% | **59%** |
+| Would rather ask if only the assistant can see | 38% | 73% | **67%** |
+| Have waited a long time for help | 24% | 74% | **65%** |
+| Need to know their place in the queue | 49% | 74% | **69%** |
+
+Across both rounds, most students have held back a question, felt uncomfortable asking in front of classmates, and waited a long time for help. That is why a Flare takes one short question, stays private, and shows the student's place in line.
+
+The two rounds used different scales: round 2 had no neutral option, so part of the rise comes from the scale, and round 1 alone is the stricter reading. The answers are also self-reported.
 
 ## The solution
 
@@ -124,7 +134,7 @@ We designed Mercusoar before writing code. Everything below is also in the [Figm
 
 ### User personas
 
-Two composite personas, built only from our survey, interviews and observation. The names are invented; every pain point cites its source.
+Two composite personas, built only from our survey, interviews and observation. The names are invented; every pain point cites its source. The badges show the status when the personas were drawn; screen view with consent has been built since.
 
 <img src="docs/images/personas.png" width="820" alt="Personas: Nadia, 19, a third-semester student who sometimes stays silent when stuck; Bima, 21, a lab assistant who is called many times for the same question">
 
