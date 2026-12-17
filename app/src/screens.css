@@ -87,6 +87,23 @@ textarea {
 .status-eyebrow { margin: 0; font-size: 0.8rem; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; }
 .status-eyebrow.wait { color: var(--color-amber); }
 .status-eyebrow.ok { color: var(--color-teal); }
+/* The student's queue number: the same #N the assistants see. */
+.queue-head-student { display: flex; align-items: center; gap: var(--space-4); }
+.queue-number {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 84px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
+  border: 2px solid currentColor;
+  line-height: 1.1;
+}
+.queue-number.wait { color: var(--color-amber); }
+.queue-number.ok { color: var(--color-teal); }
+.queue-number-label { font-size: 0.7rem; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; }
+.queue-number strong { font-size: 2.25rem; font-weight: 800; }
 .your-question {
   margin: 0;
   padding: var(--space-3) var(--space-4);

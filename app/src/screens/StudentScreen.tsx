@@ -383,17 +383,26 @@ function FlareStatus({ flare, onCancel }: { flare: MyFlare; onCancel: () => void
   useEffect(() => {
     if (helping) setConfirming(false);
   }, [helping]);
+  // Flares before this one, in the same order the assistants see.
+  const ahead = flare.position - 1;
   return (
     <div className="status-block">
-      <p className={`status-eyebrow ${helping ? "ok" : "wait"}`}>
-        {helping ? "Help is on the way" : "Flare sent"}
-      </p>
+      <div className="queue-head-student">
+        {/* Same number as #N on the assistants' queue, so both sides can match it. */}
+        <p className={`queue-number ${helping ? "ok" : "wait"}`} aria-label={`Queue number ${flare.position}`}>
+          <span className="queue-number-label">Queue</span>
+          <strong>#{flare.position}</strong>
+        </p>
+        <p className={`status-eyebrow ${helping ? "ok" : "wait"}`}>
+          {helping ? "Help is on the way" : "Flare sent"}
+        </p>
+      </div>
       <h1>
         {helping
           ? `The ${flare.claimed_by} assistant is helping you`
-          : flare.position === 1
+          : ahead === 0
             ? "You're next in line"
-            : `You're #${flare.position} in line`}
+            : `${ahead} ${ahead === 1 ? "Flare" : "Flares"} ahead of you`}
       </h1>
       {flare.task !== null && <p className="task-tag">Task {flare.task}</p>}
       {flare.question ? (
