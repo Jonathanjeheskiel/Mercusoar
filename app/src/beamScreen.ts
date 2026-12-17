@@ -7,6 +7,10 @@ import { useMemo, useRef, useState } from "react";
 const FORMAT = 2;
 const HEADER_BYTES = 13;
 const PART_BYTES = 12;
+// beam.rs never sends more. A tampered student app could otherwise ask for a
+// canvas of many gigabytes and freeze this window.
+const MAX_WIDTH = 1920;
+const MAX_HEIGHT = 8192;
 
 type Part = { x: number; y: number; w: number; h: number; jpeg: Blob };
 type Frame = { full: boolean; seq: number; delay: number; w: number; h: number; parts: Part[] };
@@ -20,7 +24,7 @@ export function readFrame(data: ArrayBuffer): Frame | null {
   const h = v.getUint16(10, true);
   const count = v.getUint8(12);
   let at = HEADER_BYTES + PART_BYTES * count;
-  if (!w || !h || data.byteLength < at) return null;
+  if (!w || !h || w > MAX_WIDTH || h > MAX_HEIGHT || data.byteLength < at) return null;
   const parts: Part[] = [];
   for (let i = 0; i < count; i++) {
     const p = HEADER_BYTES + PART_BYTES * i;

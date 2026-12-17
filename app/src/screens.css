@@ -414,10 +414,18 @@ textarea {
 .btn-danger { border-color: var(--color-error); color: var(--color-error); }
 .beam-control { color: var(--color-teal); }
 .beam-control-note { margin: 0; font-size: 0.9rem; }
+.beam-control-note kbd {
+  font: inherit;
+  font-weight: 600;
+  padding: 1px 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: var(--color-card);
+}
 
 /* Beam control: the screen takes the assistant's clicks and keys. */
 .beam-screen.controlling { cursor: default; }
-.beam-screen.controlling:focus { outline: 2px solid var(--color-teal); outline-offset: -2px; }
+.beam-screen.controlling { outline: 2px solid var(--color-teal); outline-offset: -2px; }
 .beam-screen canvas { user-select: none; }
 
 /* Beam minimized: a live thumbnail in the corner over the Lab Chart, so the

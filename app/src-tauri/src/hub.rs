@@ -1375,7 +1375,7 @@ mod tests {
     /// nothing readable gets through.
     /// The Beam stays live on a slow network: old pictures never queue up.
     /// (When every frame was a whole screen and nothing was confirmed, the
-    /// picture here was 8 seconds old after 12 seconds, and getting older.)
+    /// picture here was several seconds old after 12 seconds, and getting older.)
     #[tokio::test(flavor = "multi_thread")]
     async fn a_beam_stays_live_on_a_slow_network() {
         use crate::beam::{self, tests::screen_like};

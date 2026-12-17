@@ -4,6 +4,7 @@ mod control;
 mod demo;
 mod discovery;
 mod hub;
+mod keylock;
 mod logbook;
 mod secure;
 
@@ -193,6 +194,33 @@ fn beam_control(id: u64, on: bool) {
     if on { control::allow(id) } else { control::stop() }
 }
 
+/// The student allowed control: from now on this PC's keys, also the Windows
+/// key, go to the student with Flare `flare` over hub connection `id`, until
+/// the assistant taps Alt (see keylock.rs). `changes` hears when the keyboard
+/// is locked (true) and when it is not.
+#[tauri::command]
+fn keylock_start(window: tauri::Window, id: u64, flare: u64, changes: Channel<bool>) -> Result<(), String> {
+    #[cfg(windows)]
+    let handle = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    #[cfg(not(windows))]
+    let handle = { let _ = window; 0 };
+    keylock::start(id, flare, handle, move |locked| {
+        let _ = changes.send(locked);
+    })
+}
+
+/// Lock or unlock the keyboard, when the assistant clicks in or out of the picture.
+#[tauri::command]
+fn keylock_set(locked: bool) {
+    keylock::set(locked);
+}
+
+/// Control ended: the keyboard works normally again.
+#[tauri::command]
+fn keylock_stop() {
+    keylock::stop();
+}
+
 /// An assistant asked to see this screen: bring the window forward (the
 /// student is probably in their code editor) and flash it in the taskbar.
 #[tauri::command]
@@ -330,6 +358,10 @@ fn local_ip() -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Without this, Windows hides keys from the keyboard lock (keylock.rs)
+        // exactly while our own window is in front: the window library asks for
+        // raw keyboard events, which Mercusoar does not use.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         // A page that loads again (F5, Ctrl+R) can no longer reach the hub
         // connections of the page before it: close them, so they do not stay
         // on the hub as ghosts.
@@ -339,10 +371,11 @@ pub fn run() {
                 // The new page knows nothing of a Beam: end it and restore the window.
                 beam::stop();
                 control::stop();
+                keylock::stop();
                 let _ = bar_off(&webview.window());
             }
         })
-        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook, beam_start, beam_stop, beam_bar, beam_attention, beam_control, demo_start, demo_stop, demo_pcs])
+        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook, beam_start, beam_stop, beam_bar, beam_attention, beam_control, keylock_start, keylock_set, keylock_stop, demo_start, demo_stop, demo_pcs])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

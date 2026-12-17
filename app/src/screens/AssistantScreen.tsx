@@ -131,7 +131,7 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
     beamScreen.push(frame, (seq, full) => send({ type: "beam_ack", id, seq, full }));
   }
 
-  const { status, send, rejectReason, problem } = useHub(
+  const { status, send, rejectReason, problem, connectionId } = useHub(
     address,
     code ? { type: "hello_assistant", name: seat, passcode: code } : null,
     onMessage,
@@ -328,6 +328,7 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
             send({ type: "beam_control_request", id: beam.id });
           }}
           onStopControl={() => send({ type: "beam_control_stop", id: beam.id })}
+          connectionId={connectionId}
           onInput={(input) => send({ type: "beam_input", id: beam.id, input })}
           onClose={() => {
             setBeam(null);

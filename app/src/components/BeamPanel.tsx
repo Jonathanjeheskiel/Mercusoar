@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { BeamInput, BeamPhase, ControlState, MAX_HINT } from "../protocol";
 
 /** The Beam this assistant asked for, as the assistant screen keeps it. */
@@ -36,6 +37,8 @@ type Props = {
   onRequestControl: () => void;
   onStopControl: () => void;
   onInput: (input: BeamInput) => void;
+  /** Id of the hub connection, for the keyboard lock (keylock.rs). */
+  connectionId: () => number | null;
 };
 
 /** Pointer moves sent per second while in control (the hub allows more). */
@@ -46,11 +49,12 @@ const BUTTONS: Record<number, Button> = { 0: "left", 1: "middle", 2: "right" };
  * Beam: a student's screen, live, over the whole window so code is readable.
  * It can be minimized to a live thumbnail in the corner while the assistant
  * uses the queue. With the student's second yes, the assistant's clicks,
- * scrolling and keys on the screen go to that PC (Beam control).
+ * scrolling and keys go to that PC (Beam control). The keyboard is locked to it,
+ * also the Windows key, until the assistant taps Alt or clicks elsewhere.
  * Frames are kept in memory for display and never saved.
  */
 export default function BeamPanel(props: Props) {
-  const { beam, canvas, delay, otherVersion, onHint, onStop, onResolve, onClose, onRequestControl, onStopControl, onInput } = props;
+  const { beam, canvas, delay, otherVersion, onHint, onStop, onResolve, onClose, onRequestControl, onStopControl, onInput, connectionId } = props;
   const [zoom, setZoom] = useState<Zoom>("fit");
   const [hint, setHint] = useState("");
   const [lastHint, setLastHint] = useState<string | null>(null);
@@ -58,6 +62,12 @@ export default function BeamPanel(props: Props) {
   const live = beam.state === "viewing";
   const open = beam.state === "asking" || live;
   const controlling = live && beam.control === "on" && !minimized;
+
+  /** In control, and the keyboard and mouse are on the student's PC now. */
+  const [locked, setLocked] = useState(false);
+  const active = controlling && locked;
+  // True if Rust could not lock the keyboard: then the page sends the keys it sees.
+  const pageKeys = useRef(false);
 
   const screenRef = useRef<HTMLDivElement>(null);
   // What this assistant holds down on the student's PC, to let go of it all
@@ -79,21 +89,56 @@ export default function BeamPanel(props: Props) {
     h.buttons.clear();
   }
 
-  // Control on: keys go to the screen at once. Control off: let go of everything.
+  // Control on: lock the keyboard to the student's PC. Control off: unlock it.
+  // Rust sends the keys itself, and tells us when a tap on Alt changes the lock.
   useEffect(() => {
-    if (!controlling) return;
+    const id = connectionId();
+    if (!controlling || id === null) return;
+    let over = false;
+    const changes = new Channel<boolean>();
+    changes.onmessage = (now) => {
+      if (!over) setLocked(now);
+    };
+    pageKeys.current = false;
+    invoke("keylock_start", { id, flare: beam.id, changes }).catch(() => {
+      if (over) return;
+      pageKeys.current = true;
+      setLocked(true);
+    });
+    // Alt on its own would open the window's menu and take the next key.
+    const noMenu = (e: KeyboardEvent) => e.key === "Alt" && e.preventDefault();
+    window.addEventListener("keydown", noMenu);
+    window.addEventListener("keyup", noMenu);
+    return () => {
+      over = true;
+      window.removeEventListener("keydown", noMenu);
+      window.removeEventListener("keyup", noMenu);
+      void invoke("keylock_stop");
+      setLocked(false);
+    };
+  }, [controlling, beam.id]);
+
+  function lock(on: boolean) {
+    if (!controlling || on === locked) return;
+    setLocked(on);
+    if (!pageKeys.current) void invoke("keylock_set", { locked: on });
+  }
+
+  // In: the screen has the focus. Out: let go of everything.
+  useEffect(() => {
+    if (!active) return;
     screenRef.current?.focus();
     return () => {
       if (moveTimer.current !== null) window.clearTimeout(moveTimer.current);
       moveTimer.current = null;
       releaseAll();
     };
-  }, [controlling]);
+  }, [active]);
 
   // The wheel needs a listener that may cancel scrolling (React's is passive).
   useEffect(() => {
     const el = screenRef.current;
-    if (!controlling || !el) return;
+    if (!active || !el) return;
     function wheel(e: WheelEvent) {
       e.preventDefault();
       // Lines or pages to pixels, then pixels to Windows wheel units (120 a notch).
@@ -105,7 +150,7 @@ export default function BeamPanel(props: Props) {
     }
     el.addEventListener("wheel", wheel, { passive: false });
     return () => el.removeEventListener("wheel", wheel);
-  }, [controlling]);
+  }, [active]);
 
   /** Where the pointer is on the student's screen, as fractions, or null if off it. */
   function at(e: { clientX: number; clientY: number }) {
@@ -120,7 +165,7 @@ export default function BeamPanel(props: Props) {
   }
 
   function mouseMove(e: React.MouseEvent) {
-    if (!controlling) return;
+    if (!active) return;
     const p = at(e);
     if (!p) return;
     latestMove.current = p;
@@ -139,6 +184,11 @@ export default function BeamPanel(props: Props) {
     const p = at(e);
     if (!button || !p) return;
     e.preventDefault();
+    if (!locked) {
+      if (down) lock(true); // this click only goes back in
+      return;
+    }
+    if (!down && !held.current.buttons.has(button)) return; // that click's release
     if (down) {
       held.current.buttons.add(button);
       screenRef.current?.focus();
@@ -149,8 +199,11 @@ export default function BeamPanel(props: Props) {
   }
 
   function key(e: React.KeyboardEvent, down: boolean) {
-    if (!controlling || !e.code) return;
+    if (!active || !e.code) return;
     e.preventDefault();
+    // With the keyboard lock, Rust has sent the key already. What still gets
+    // here was pressed by a program, e.g. by control itself on one laptop.
+    if (!pageKeys.current) return;
     if (down) held.current.keys.add(e.code);
     else held.current.keys.delete(e.code);
     onInput({ kind: "key", code: e.code, down });
@@ -253,7 +306,16 @@ export default function BeamPanel(props: Props) {
 
       {live && controlling && (
         <p className="beam-control-note">
-          Your clicks, scrolling and keys go to PC {beam.pc} while the screen has focus. Click the screen to type.
+          {active ? (
+            <>
+              Your mouse and keyboard are on PC {beam.pc}, also the Windows key. Tap <kbd>Alt</kbd> to get out.
+            </>
+          ) : (
+            <>
+              Your mouse and keyboard are back on this PC. Tap <kbd>Alt</kbd> or click the screen to control PC{" "}
+              {beam.pc} again.
+            </>
+          )}
         </p>
       )}
       {live && controlling && beam.samePc && (
@@ -268,9 +330,9 @@ export default function BeamPanel(props: Props) {
 
       <div
         ref={screenRef}
-        className={`beam-screen zoom-${zoom} ${controlling ? "controlling" : ""}`}
+        className={`beam-screen zoom-${zoom} ${active ? "controlling" : ""}`}
         tabIndex={controlling ? 0 : -1}
-        aria-label={controlling ? `Screen of PC ${beam.pc}. Keys and clicks go to that PC.` : undefined}
+        aria-label={active ? `Screen of PC ${beam.pc}. Keys and clicks go to that PC. Tap Alt to get out.` : undefined}
         onMouseMove={mouseMove}
         onMouseDown={(e) => mouseButton(e, true)}
         onMouseUp={(e) => mouseButton(e, false)}
@@ -283,7 +345,7 @@ export default function BeamPanel(props: Props) {
         onContextMenu={(e) => controlling && e.preventDefault()}
         onKeyDown={(e) => key(e, true)}
         onKeyUp={(e) => key(e, false)}
-        onBlur={() => controlling && releaseAll()}
+        onBlur={() => lock(false)}
       >
         {picture ?? <p className="beam-wait">{waitText(beam, otherVersion)}</p>}
       </div>
