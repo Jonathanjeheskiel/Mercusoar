@@ -107,7 +107,7 @@ A help button on its own is not new. Classroom suites such as Veyon, NetSupport 
 | ✅ Built | **Encrypted connections** (TLS 1.3), and an assistant login (SPAKE2) that never sends the passcode and refuses a fake hub |
 | ✅ Built | **Hub fingerprint** in the lab config, so student PCs also refuse a fake hub |
 | ✅ Built | **Windows installer** built and published by GitHub Actions for every release |
-| ✅ Built | **Beam (view only)**: after a Flare, the assistant who took it can ask to see that student's screen and send private hints. Nothing is shown until the student presses Allow, and a bar with a Stop button stays on screen |
+| ✅ Built | **Beam**: after a Flare, the assistant who took it can ask to see that student's screen and send private hints. Nothing is shown until the student presses Allow, and a bar with a Stop button stays on screen |
 | ✅ Built | **Beam control**: the assistant may also click and type on the student's PC, only after a second approval, with its own Stop |
 | ✅ Built | **v0.4.0**: a question is required, Beam is about 5 times faster (up to 10 pictures a second), both Beam views can be minimized, and simulated students can be added from inside the app for a demo |
 | ✅ Built | **Confirm before cancel and release**: cancelling a Flare or releasing one asks first, in place, with the safe choice focused, so a misclick can't lose a student's place in line |
@@ -116,7 +116,7 @@ A help button on its own is not new. Classroom suites such as Veyon, NetSupport 
 | 🔜 Next | Room layouts for every lab, and reconnecting automatically after a restart |
 | 🔜 Next | A pilot in a real BINUS lab |
 
-**Plan to Final Day (16 December 2026):** a mini-lab trial with 6 to 10 volunteer classmates from 12 to 15 December. Each does one task set twice, once raising hands and once with Mercusoar, in swapped order. We will measure how many stuck students ask, waiting time and repeated explanations. On Final Day we will build remote control behind a second approval (FD1), the session summary from the Logbook (FD2), and fixes for the most serious problems found in the trial (FD3).
+**Plan to Final Day (19 December 2026):** a mini-lab trial with 6 to 10 volunteer classmates from 12 to 15 December. Each does one task set twice, once raising hands and once with Mercusoar, in swapped order. We will measure how many stuck students ask, waiting time and repeated explanations. Remote control behind a second approval (FD1) already shipped in v0.4.0. On Final Day we will build the session summary from the Logbook (FD2) and fixes for the most serious problems found in the trial (FD3).
 
 ## Design
 
@@ -130,13 +130,13 @@ Two composite personas, built only from our survey, interviews and observation. 
 
 ### User flow
 
-From a student getting stuck to the help being shared with the class. Dashed steps are planned, not built yet.
+From a student getting stuck to the help being shared with the class. Dashed steps were still planned when this was drawn. Screen view, hints and control are built since v0.4.0; the session summary is still planned.
 
 <img src="docs/images/user-flow.png" width="820" alt="User flow: student is stuck, sends a Flare, sees their place in line, an assistant claims it, helps at the PC or with consented screen view, and a repeated question is explained at the front">
 
 ### Low-fidelity wireframes
 
-Hand-drawn sketches of every screen. W1, W2, W3, W6 and W7 are built; W5, W8 and the hint in W4 are planned. The numbered marks are the design decisions noted under each sketch.
+Hand-drawn sketches of every screen. W1 to W7 are now built; W8, the session summary, is planned. The badges in the picture show the status when it was drawn, before v0.3.0, and the question in W2 has been required since v0.4.0. The numbered marks are the design decisions noted under each sketch.
 
 <img src="docs/images/wireframes.png" width="820" alt="Eight hand-drawn wireframes: setup, send a Flare, waiting in line, help is coming, consent to screen view, assistant console, projector view and session summary">
 
