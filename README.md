@@ -62,7 +62,7 @@ When a student gets stuck, the only way to get help is to raise a hand or call a
 | Have waited a long time for help | 24% | 74% | **65%** |
 | Need to know their place in the queue | 49% | 74% | **69%** |
 
-Across both rounds, most students have held back a question, felt uncomfortable asking in front of classmates, and waited a long time for help. That is why a Flare takes one short question, stays private, and shows the student's place in line.
+With both rounds combined, more than half of students agree that they sometimes hold back a question, feel uncomfortable asking in front of classmates, and have waited a long time for help. That is why a Flare takes one short question, stays private, and shows the student's place in line.
 
 The two rounds used different scales: round 2 had no neutral option, so part of the rise comes from the scale, and round 1 alone is the stricter reading. The answers are also self-reported.
 
