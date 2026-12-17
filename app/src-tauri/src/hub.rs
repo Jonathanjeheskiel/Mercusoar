@@ -60,12 +60,12 @@ const MAX_QUESTION_LEN: usize = 200;
 // ----- Limits, so one misbehaving computer cannot take the hub down -----
 /// Largest text message a client may send. Real messages are well under 1 KB.
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
-/// Largest screen frame (one JPEG) a student PC may send during a Beam.
+/// Largest screen frame a student PC may send during a Beam.
 /// beam.rs keeps every frame under this.
 pub const MAX_FRAME_BYTES: usize = 512 * 1024;
 /// Screen frames per second passed on for one Beam. Extra frames are dropped.
-/// beam.rs sends up to 10, and fewer while the screen does not change.
-const MAX_FRAMES_PER_SEC: u32 = 15;
+/// beam.rs sends up to 20, and fewer while the screen does not change.
+const MAX_FRAMES_PER_SEC: u32 = 25;
 /// Binary messages per second one window may send before it is disconnected.
 /// Counted apart from MAX_MESSAGES_PER_SEC, so a live screen never uses up
 /// the budget for clicks; well above what beam.rs sends.
@@ -162,6 +162,10 @@ enum ClientMsg {
         id: Option<u64>,
     },
     BeamInput { id: u64, input: Input },
+    /// The assistant's window has drawn every frame up to `seq`, or (`full`)
+    /// missed one. Passed on to the student PC, which sends the next frame
+    /// only then (see beam.rs), so old pictures never queue up.
+    BeamAck { id: u64, seq: u32, full: bool },
 }
 
 enum Role {
@@ -532,6 +536,7 @@ impl Hub {
             // Sent many times a second; the reader loop passes them to
             // `forward_input` instead, without updating everyone.
             ClientMsg::BeamInput { id, input } => self.forward_input(cid, id, input),
+            ClientMsg::BeamAck { id, seq, full } => self.forward_ack(cid, id, seq, full),
         }
         true
     }
@@ -553,6 +558,13 @@ impl Hub {
         };
         if input.is_valid() {
             self.push_to(b.student, json!({ "type": "beam_input", "input": input }));
+        }
+    }
+
+    /// Tell the student whose screen window `cid` is viewing that a frame was drawn.
+    fn forward_ack(&self, cid: u64, id: u64, seq: u32, full: bool) {
+        if let Some(b) = self.beams.iter().find(|b| b.viewer == cid && b.flare_id == id && b.viewing) {
+            self.push_to(b.student, json!({ "type": "beam_ack", "seq": seq, "full": full }));
         }
     }
 
@@ -878,6 +890,8 @@ const TLS_HANDSHAKE: u8 = 0x16;
 /// Unencrypted connections are only accepted from this PC itself.
 /// `slot` keeps this connection counted until the function returns.
 async fn serve(stream: TcpStream, addr: SocketAddr, hub: SharedHub, tls: TlsAcceptor, slot: ConnSlot) {
+    // Send small messages (clicks, confirmed frames) at once, not bundled.
+    let _ = stream.set_nodelay(true);
     // One deadline for all handshakes, so a silent connection cannot hold its slot.
     let deadline = Deadline::now() + HELLO_TIMEOUT;
     let mut first = [0u8; 1];
@@ -985,6 +999,14 @@ async fn handle_connection<S>(
         let parsed = serde_json::from_str::<ClientMsg>(&text);
         // Beam control input has its own budget, and changes nothing anyone
         // else sees, so it skips the update to every window.
+        // One per frame, so it has the same limit as the frames themselves.
+        if let Ok(ClientMsg::BeamAck { id, seq, full }) = parsed {
+            binary_in_window += 1;
+            if binary_in_window <= MAX_BINARY_PER_SEC {
+                hub.lock().await.forward_ack(cid, id, seq, full);
+            }
+            continue;
+        }
         if let Ok(ClientMsg::BeamInput { id, input }) = parsed {
             inputs_in_window += 1;
             if inputs_in_window <= MAX_INPUTS_PER_SEC {
@@ -1293,7 +1315,6 @@ mod tests {
     #[tokio::test]
     async fn a_beam_frame_reaches_the_assistant_over_the_network() {
         use crate::client::{self, tests::open_test, Hello, HubEvent};
-        use base64::Engine;
 
         let (passcode, port) = start_on(0, &HubKey::generate().unwrap(), None).await.unwrap();
         async fn next(events: &mut mpsc::UnboundedReceiver<HubEvent>) -> HubEvent {
@@ -1337,11 +1358,11 @@ mod tests {
         let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
         assert!(client::send_binary(student, jpeg.clone()));
         let frame = loop {
-            if let HubEvent::Frame { jpeg } = next(&mut a_events).await {
-                break jpeg;
+            if let HubEvent::Frame { data } = next(&mut a_events).await {
+                break data;
             }
         };
-        assert_eq!(base64::engine::general_purpose::STANDARD.decode(frame).unwrap(), jpeg);
+        assert_eq!(frame, jpeg);
 
         // Once the connection is closed, the capture is told to stop.
         client::close(student);
@@ -1352,6 +1373,103 @@ mod tests {
     /// Relays the app's connections to the hub through a proxy that records
     /// every byte, like someone listening on the network, and checks that
     /// nothing readable gets through.
+    /// The Beam stays live on a slow network: old pictures never queue up.
+    /// (When every frame was a whole screen and nothing was confirmed, the
+    /// picture here was 8 seconds old after 12 seconds, and getting older.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_beam_stays_live_on_a_slow_network() {
+        use crate::beam::{self, tests::screen_like};
+        use crate::client::{self, HubEvent};
+
+        // 8 Mbit a second, and a screen that scrolls in every capture.
+        let (assistant, mut a_events, student, id) = slow_lab(1_000_000).await;
+        let pages: Vec<_> = (0..6).map(|n| screen_like(1920, 1080, n * 7)).collect();
+        let taken = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let times = taken.clone();
+        beam::start_with(student, move || {
+            let mut times = times.lock().unwrap();
+            times.push(Instant::now());
+            Ok(pages[times.len() % pages.len()].clone())
+        });
+
+        let started = Instant::now();
+        let mut ages = Vec::new();
+        while started.elapsed() < Duration::from_secs(6) {
+            let event = tokio::time::timeout(Duration::from_secs(3), a_events.recv()).await.expect("the Beam stalled");
+            let Some(HubEvent::Frame { data }) = event else { continue };
+            // Every capture here differs and fits, so frame N shows capture N.
+            let seq = u32::from_le_bytes(data[2..6].try_into().unwrap());
+            ages.push(taken.lock().unwrap()[seq as usize - 1].elapsed().as_millis());
+            client::send(assistant, json!({ "type": "beam_ack", "id": id, "seq": seq, "full": false }).to_string());
+        }
+        beam::stop();
+        println!("{} frames, ages in ms: {ages:?}", ages.len());
+        ages.drain(..3); // the first ones find out how fast the network is
+        assert!(ages.len() >= 15, "only {} frames in 6 seconds", ages.len());
+        ages.sort();
+        assert!(ages[ages.len() / 2] < 700, "usually {} ms old", ages[ages.len() / 2]);
+        assert!(ages[ages.len() - 1] < 1500, "up to {} ms old", ages[ages.len() - 1]);
+    }
+
+    /// Front is viewing PC 7 over a network that carries `rate` bytes a second
+    /// from the student to the hub. Returns the assistant's connection and
+    /// events, the student's connection, and the Flare.
+    async fn slow_lab(rate: usize) -> (u64, mpsc::UnboundedReceiver<crate::client::HubEvent>, u64, u64) {
+        use crate::client::{Hello, HubEvent, tests::open_test};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn wait_for(events: &mut mpsc::UnboundedReceiver<HubEvent>, kind: &str) -> serde_json::Value {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.expect("no event in time");
+                if let Some(HubEvent::Message { text }) = event {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if value["type"] == kind {
+                        return value;
+                    }
+                }
+            }
+        }
+        let (passcode, hub_port) = start_on(0, &HubKey::generate().unwrap(), None).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (student, _) = listener.accept().await.unwrap();
+            let hub = TcpStream::connect(("127.0.0.1", hub_port)).await.unwrap();
+            let (mut from_student, mut to_student) = student.into_split();
+            let (mut from_hub, mut to_hub) = hub.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_hub, &mut to_student).await });
+            let mut buf = vec![0u8; 16 * 1024];
+            let mut free_at = Instant::now();
+            while let Ok(n @ 1..) = from_student.read(&mut buf).await {
+                // The network is busy with these bytes for n / rate seconds.
+                // Timers wake up late by up to 16 ms; make up for that.
+                let soonest = Instant::now() - Duration::from_millis(40);
+                free_at = free_at.max(soonest) + Duration::from_secs_f64(n as f64 / rate as f64);
+                tokio::time::sleep_until(free_at.into()).await;
+                if to_hub.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (s, mut s_events) = open_test(slow_port, Hello::HelloStudent { pc: 7 });
+        let (a, mut a_events) = open_test(hub_port, Hello::HelloAssistant { name: "Front".into(), passcode });
+        wait_for(&mut a_events, "auth_ok").await;
+        wait_for(&mut s_events, "my_flare").await;
+        crate::client::send(s, r#"{"type":"flare","question":"x"}"#.into());
+        let id = loop {
+            let state = wait_for(&mut a_events, "state").await;
+            if let Some(id) = state["flares"][0]["id"].as_u64() {
+                break id;
+            }
+        };
+        crate::client::send(a, json!({ "type": "claim", "id": id }).to_string());
+        crate::client::send(a, json!({ "type": "beam_request", "id": id }).to_string());
+        wait_for(&mut s_events, "beam_ask").await;
+        crate::client::send(s, r#"{"type":"beam_answer","allow":true}"#.into());
+        while wait_for(&mut a_events, "beam_state").await["state"] != "viewing" {}
+        (a, a_events, s, id)
+    }
+
     #[tokio::test]
     async fn nothing_readable_on_the_network() {
         use crate::client::{self, tests::open_test, Hello, HubEvent};
@@ -1908,6 +2026,21 @@ mod tests {
             lab.hub.forward_frame(lab.student, Bytes::from_static(b"jpeg"));
         }
         assert_eq!(frames(&mut lab.front_rx).len(), MAX_FRAMES_PER_SEC as usize);
+    }
+
+    #[test]
+    fn only_the_viewer_can_confirm_frames() {
+        let mut lab = beam_lab();
+        let id = lab.id;
+        let ack = |seq| ClientMsg::BeamAck { id, seq, full: false };
+        lab.hub.handle(lab.front, ack(1)); // not viewing yet
+        lab.start(true);
+        lab.hub.handle(lab.back, ack(2));
+        lab.hub.handle(lab.student, ack(3));
+        lab.hub.handle(lab.front, ack(4));
+        let acks = of_type(&mut lab.student_rx, "beam_ack");
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0]["seq"], 4);
     }
 
     #[test]

@@ -4,11 +4,13 @@ import { ClientMessage, Hello, HubMessage } from "./protocol";
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected" | "rejected";
 
-/** What the Rust side reports about one connection (HubEvent in client.rs). */
+/**
+ * What the Rust side reports about one connection (HubEvent in client.rs).
+ * Beam screen frames (assistants) come as bare bytes instead.
+ */
 type HubEvent =
   | { kind: "open" }
   | { kind: "message"; text: string }
-  | { kind: "frame"; jpeg: string } // a Beam screen frame, base64 JPEG (assistants)
   | { kind: "closed"; reason: string | null }; // reason: why it could not connect
 
 /**
@@ -27,7 +29,7 @@ export function useHub(
   address: string | null,
   hello: Hello | null,
   onMessage: (msg: HubMessage) => void,
-  onFrame?: (jpeg: string) => void,
+  onFrame?: (frame: ArrayBuffer) => void,
 ) {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   /** Why the hub refused this window, e.g. "Wrong passcode". */
@@ -61,10 +63,12 @@ export function useHub(
       attempt = mine;
       const current = () => !stopped && attempt === mine;
 
-      const events = new Channel<HubEvent>();
+      const events = new Channel<HubEvent | ArrayBuffer>();
       events.onmessage = (event) => {
         if (!current()) return;
-        if (event.kind === "open") {
+        if (event instanceof ArrayBuffer) {
+          onFrameRef.current?.(event);
+        } else if (event.kind === "open") {
           mine.open = true;
           connectionRef.current = mine.id; // null if the id has not arrived yet
           setStatus("connected");
@@ -83,8 +87,6 @@ export function useHub(
             setRejectReason(msg.message);
           }
           onMessageRef.current(msg);
-        } else if (event.kind === "frame") {
-          onFrameRef.current?.(event.jpeg);
         } else {
           if (event.reason) setProblem(event.reason);
           retryLater();

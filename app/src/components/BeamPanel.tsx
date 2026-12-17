@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BeamInput, BeamPhase, ControlState, MAX_HINT } from "../protocol";
 
 /** The Beam this assistant asked for, as the assistant screen keeps it. */
@@ -23,8 +23,12 @@ type Button = "left" | "middle" | "right";
 
 type Props = {
   beam: BeamView;
-  /** Latest screen frame, base64 JPEG. */
-  frame: string | null;
+  /** The live picture (beamScreen.ts), null until the first frame. */
+  canvas: HTMLCanvasElement | null;
+  /** How old the picture is when it appears, in ms, once known. */
+  delay: number | null;
+  /** The student PC runs a Mercusoar version whose picture cannot be read here. */
+  otherVersion: boolean;
   onHint: (text: string) => void;
   onStop: () => void;
   onResolve: () => void;
@@ -46,7 +50,7 @@ const BUTTONS: Record<number, Button> = { 0: "left", 1: "middle", 2: "right" };
  * Frames are kept in memory for display and never saved.
  */
 export default function BeamPanel(props: Props) {
-  const { beam, frame, onHint, onStop, onResolve, onClose, onRequestControl, onStopControl, onInput } = props;
+  const { beam, canvas, delay, otherVersion, onHint, onStop, onResolve, onClose, onRequestControl, onStopControl, onInput } = props;
   const [zoom, setZoom] = useState<Zoom>("fit");
   const [hint, setHint] = useState("");
   const [lastHint, setLastHint] = useState<string | null>(null);
@@ -56,7 +60,6 @@ export default function BeamPanel(props: Props) {
   const controlling = live && beam.control === "on" && !minimized;
 
   const screenRef = useRef<HTMLDivElement>(null);
-  const imgRef = useRef<HTMLImageElement>(null);
   // What this assistant holds down on the student's PC, to let go of it all
   // when control ends or the screen loses focus, so nothing stays stuck.
   const held = useRef({ keys: new Set<string>(), buttons: new Set<Button>(), x: 0.5, y: 0.5 });
@@ -106,7 +109,7 @@ export default function BeamPanel(props: Props) {
 
   /** Where the pointer is on the student's screen, as fractions, or null if off it. */
   function at(e: { clientX: number; clientY: number }) {
-    const r = imgRef.current?.getBoundingClientRect();
+    const r = canvas?.getBoundingClientRect();
     if (!r || !r.width || !r.height) return null;
     const x = (e.clientX - r.left) / r.width;
     const y = (e.clientY - r.top) / r.height;
@@ -162,10 +165,7 @@ export default function BeamPanel(props: Props) {
     setHint("");
   }
 
-  const picture =
-    live && frame ? (
-      <img ref={imgRef} src={`data:image/jpeg;base64,${frame}`} alt={`Live screen of PC ${beam.pc}`} draggable={false} />
-    ) : null;
+  const picture = live && canvas ? <LiveScreen canvas={canvas} label={`Live screen of PC ${beam.pc}`} /> : null;
 
   if (minimized) {
     return (
@@ -175,7 +175,7 @@ export default function BeamPanel(props: Props) {
           <span className={`beam-status beam-${beam.state}`}>{statusText(beam)}</span>
         </p>
         <button className="beam-mini-screen" onClick={() => setMinimized(false)} aria-label="Show the screen again">
-          {picture ?? <span className="beam-wait">{waitText(beam)}</span>}
+          {picture ?? <span className="beam-wait">{waitText(beam, otherVersion)}</span>}
         </button>
         <div className="beam-mini-actions">
           <button className="btn-small" onClick={() => setMinimized(false)}>
@@ -202,6 +202,11 @@ export default function BeamPanel(props: Props) {
           PC {beam.pc}
           {beam.task !== null && <span className="task-tag">Task {beam.task}</span>}
           <span className={`beam-status beam-${controlling ? "control" : beam.state}`}>{statusText(beam)}</span>
+          {live && delay !== null && (
+            <span className="beam-delay" title="Time from the student's screen to yours">
+              {delay} ms delay
+            </span>
+          )}
         </h2>
         {live && (
           <div className="beam-zoom" role="group" aria-label="Zoom">
@@ -280,7 +285,7 @@ export default function BeamPanel(props: Props) {
         onKeyUp={(e) => key(e, false)}
         onBlur={() => controlling && releaseAll()}
       >
-        {picture ?? <p className="beam-wait">{waitText(beam)}</p>}
+        {picture ?? <p className="beam-wait">{waitText(beam, otherVersion)}</p>}
       </div>
 
       {live && (
@@ -313,6 +318,16 @@ export default function BeamPanel(props: Props) {
   );
 }
 
+/** Puts the live canvas, which lives outside React, in the page. */
+function LiveScreen({ canvas, label }: { canvas: HTMLCanvasElement; label: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    ref.current?.appendChild(canvas);
+    return () => canvas.remove();
+  }, [canvas]);
+  return <span className="beam-live" ref={ref} role="img" aria-label={label} />;
+}
+
 function statusText(beam: BeamView) {
   switch (beam.state) {
     case "asking":
@@ -330,12 +345,14 @@ function statusText(beam: BeamView) {
   }
 }
 
-function waitText(beam: BeamView) {
+function waitText(beam: BeamView, otherVersion: boolean) {
   switch (beam.state) {
     case "asking":
       return `Asked PC ${beam.pc} to share their screen. Nothing is shown until the student presses Allow.`;
     case "viewing":
-      return "Waiting for the first picture…";
+      return otherVersion
+        ? `PC ${beam.pc} has another version of Mercusoar. Install the same version on both PCs.`
+        : "Waiting for the first picture…";
     case "declined":
       return "The student said no. Walk over, or ask again later.";
     case "ended":

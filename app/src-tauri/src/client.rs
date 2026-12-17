@@ -6,8 +6,8 @@
 //! with `hub_open`, sends with `hub_send` and closes with `hub_close`;
 //! everything the hub says comes back as `HubEvent`s, in order.
 //! During a Beam, screen frames travel the same connection as binary messages.
-//! Beam control input (`beam_input`) is applied here, in Rust, and never
-//! reaches the page.
+//! Beam control input (`beam_input`) and confirmed frames (`beam_ack`) are
+//! handled here, in Rust, and never reach the page.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
-use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
@@ -30,7 +29,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::secure::Fingerprint;
-use crate::{control, hub, secure};
+use crate::{beam, control, hub, secure};
 
 /// Time to reach the hub and finish all handshakes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -57,9 +56,9 @@ pub enum HubEvent {
     Open,
     /// One message from the hub (JSON text).
     Message { text: String },
-    /// One screen frame of the student this assistant is viewing (Beam):
-    /// a JPEG, in base64 so the page can show it as a data: URL.
-    Frame { jpeg: String },
+    /// One screen frame of the student this assistant is viewing (Beam), as
+    /// beam.rs made it. The page gets the bare bytes (see `hub_open`).
+    Frame { data: Vec<u8> },
     /// The connection ended or could not be made. Always the last event.
     /// `reason` says why it could not be made, in words for the screen.
     Closed { reason: Option<String> },
@@ -177,6 +176,11 @@ pub fn send_binary(id: u64, frame: Vec<u8>) -> bool {
     true
 }
 
+/// Is connection `id` still there?
+pub fn is_open(id: u64) -> bool {
+    open_connections().get(&id).is_some_and(|entry| !entry.tx.is_closed())
+}
+
 /// Close connection `id`. A `Closed` event follows.
 pub fn close(id: u64) {
     open_connections().remove(&id);
@@ -286,34 +290,35 @@ async fn log_in(mut ws: Ws, name: String, passcode: &str, binding: &secure::Bind
 }
 
 /// Pass messages both ways on connection `id` until either side closes.
-async fn pump(id: u64, mut ws: Ws, mut outbox: mpsc::Receiver<Message>, on_event: &(impl Fn(HubEvent) + Sync)) {
-    loop {
-        tokio::select! {
-            out = outbox.recv() => match out {
-                Some(msg) => {
-                    if ws.send(msg).await.is_err() {
-                        return;
-                    }
-                }
-                None => {
-                    // Closed by the page. Say goodbye, but do not wait long.
-                    let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
-                    return;
-                }
-            },
-            msg = ws.next() => match msg {
-                Some(Ok(Message::Text(text))) => {
-                    if !control::handle_from_hub(id, &text) {
+/// Sending and receiving do not wait for each other: while a screen frame is
+/// still going out on a slow network, the assistant's clicks keep coming in.
+async fn pump(id: u64, ws: Ws, mut outbox: mpsc::Receiver<Message>, on_event: &(impl Fn(HubEvent) + Sync)) {
+    let (mut ws_out, mut ws_in) = ws.split();
+    let send = async {
+        while let Some(msg) = outbox.recv().await {
+            if ws_out.send(msg).await.is_err() {
+                return;
+            }
+        }
+        // Closed by the page. Say goodbye, but do not wait long.
+        let _ = timeout(Duration::from_secs(1), ws_out.close()).await;
+    };
+    let receive = async {
+        while let Some(Ok(msg)) = ws_in.next().await {
+            match msg {
+                Message::Text(text) => {
+                    if !control::handle_from_hub(id, &text) && !beam::handle_from_hub(id, &text) {
                         on_event(HubEvent::Message { text: text.to_string() });
                     }
                 }
-                Some(Ok(Message::Binary(jpeg))) => {
-                    on_event(HubEvent::Frame { jpeg: base64::engine::general_purpose::STANDARD.encode(jpeg) });
-                }
-                Some(Ok(_)) => {}
-                _ => return,
-            },
+                Message::Binary(data) => on_event(HubEvent::Frame { data: data.to_vec() }),
+                _ => {}
+            }
         }
+    };
+    tokio::select! {
+        _ = send => {}
+        _ = receive => {}
     }
 }
 

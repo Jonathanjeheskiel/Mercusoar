@@ -10,7 +10,7 @@ mod secure;
 use std::net::{Ipv4Addr, UdpSocket};
 
 use serde::{Deserialize, Serialize};
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::Manager;
 use tokio::sync::Mutex;
 
@@ -134,19 +134,29 @@ async fn find_hubs() -> Result<Vec<String>, String> {
 /// encrypted. Returns the connection id; `events` reports what happens.
 /// If the lab config pins a hub fingerprint, only that hub is accepted. The
 /// pin is read here from the config file, never taken from the page.
+///
+/// Events are JSON, except Beam screen frames: those are bare bytes (an
+/// ArrayBuffer in the page), which is much faster than text.
 #[tauri::command]
 fn hub_open(
     webview: tauri::Webview,
     address: String,
     hello: client::Hello,
-    events: Channel<client::HubEvent>,
+    events: Channel<InvokeResponseBody>,
 ) -> Result<u64, String> {
     let pin = load_config()?
         .and_then(|config| config.hub_fingerprint)
         .map(|text| secure::parse_fingerprint(&text).ok_or("hub_fingerprint is not valid"))
         .transpose()?;
     client::open(&address, hello, pin, webview.label(), move |event| {
-        let _ = events.send(event);
+        let body = match event {
+            client::HubEvent::Frame { data } => InvokeResponseBody::Raw(data),
+            other => match serde_json::to_string(&other) {
+                Ok(text) => InvokeResponseBody::Json(text),
+                Err(_) => return, // plain text and numbers always convert
+            },
+        };
+        let _ = events.send(body);
     })
 }
 

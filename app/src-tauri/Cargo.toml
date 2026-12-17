@@ -35,6 +35,8 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 base64 = "0.23"
 xcap = "0.10.0"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Encodes Beam frames about 3 times as fast as image does (SIMD, pure Rust, no dependencies).
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 
 # Beam control: SendInput, to click and type for the assistant (control.rs).
 # Microsoft's own bindings, already used by tokio and tauri.
@@ -50,8 +52,10 @@ opt-level = 3
 panic = "abort"
 strip = true
 
-# Beam scales and encodes the screen up to 10 times a second. Unoptimized, scaling
-# alone took over a second per frame in debug builds (npm start), so image
-# is always optimized. beam.rs calls it through DynamicImage for this reason.
+# Beam scales and encodes the screen up to 20 times a second. Unoptimized, scaling
+# alone took over a second per frame in debug builds (npm start), so both
+# are always optimized. beam.rs calls image through DynamicImage for this reason.
 [profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.jpeg-encoder]
 opt-level = 3

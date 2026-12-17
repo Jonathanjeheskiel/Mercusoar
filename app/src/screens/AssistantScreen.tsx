@@ -5,6 +5,7 @@ import ConnectionBadge from "../components/ConnectionBadge";
 import LabChart from "../components/LabChart";
 import Logo from "../components/Logo";
 import BeamPanel, { BeamView } from "../components/BeamPanel";
+import { useBeamScreen } from "../beamScreen";
 import ProjectorView from "../components/ProjectorView";
 import { Flare, HubMessage } from "../protocol";
 import { Seat } from "../types";
@@ -97,9 +98,9 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
   const [online, setOnline] = useState<number[]>([]);
   const clockOffset = useRef(0); // hub clock minus our clock, for fair wait times
 
-  // Beam: the student screen this assistant asked to see, and its latest frame.
+  // Beam: the student screen this assistant asked to see, and its live picture.
   const [beam, setBeam] = useState<BeamView | null>(null);
-  const [frame, setFrame] = useState<string | null>(null);
+  const beamScreen = useBeamScreen();
 
   function onMessage(msg: HubMessage) {
     if (msg.type === "state") {
@@ -113,7 +114,7 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
           ? { ...b, state: msg.state, reason: msg.reason, ...(msg.state !== "viewing" && { control: "off" as const }) }
           : b,
       );
-      if (msg.state !== "viewing") setFrame(null);
+      if (msg.state !== "viewing") beamScreen.reset();
     }
     if (msg.type === "beam_control") {
       setBeam((b) =>
@@ -124,11 +125,17 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
     }
   }
 
+  function onFrame(frame: ArrayBuffer) {
+    if (!beam) return;
+    const id = beam.id;
+    beamScreen.push(frame, (seq, full) => send({ type: "beam_ack", id, seq, full }));
+  }
+
   const { status, send, rejectReason, problem } = useHub(
     address,
     code ? { type: "hello_assistant", name: seat, passcode: code } : null,
     onMessage,
-    setFrame,
+    onFrame,
   );
 
   // The hub ends a Beam when this window's connection drops.
@@ -139,14 +146,14 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
           ? { ...b, state: "ended", reason: "The connection to the hub was lost.", control: "off" }
           : b,
       );
-      setFrame(null);
+      beamScreen.reset();
     }
   }, [status]);
 
   const beamActive = beam !== null && (beam.state === "asking" || beam.state === "viewing");
 
   function startBeam(f: Flare) {
-    setFrame(null);
+    beamScreen.reset();
     setBeam({ id: f.id, pc: f.pc, task: f.task, state: "asking", reason: null, control: "off", controlReason: null, samePc: false });
     send({ type: "beam_request", id: f.id });
   }
@@ -310,7 +317,9 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
       {beam !== null && (
         <BeamPanel
           beam={beam}
-          frame={frame}
+          canvas={beamScreen.ready ? beamScreen.canvas : null}
+          delay={beamScreen.delay}
+          otherVersion={beamScreen.otherVersion}
           onHint={(text) => send({ type: "beam_hint", id: beam.id, text })}
           onStop={() => send({ type: "beam_stop", id: beam.id })}
           onResolve={() => send({ type: "resolve", id: beam.id })}
@@ -322,7 +331,7 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
           onInput={(input) => send({ type: "beam_input", id: beam.id, input })}
           onClose={() => {
             setBeam(null);
-            setFrame(null);
+            beamScreen.reset();
           }}
         />
       )}

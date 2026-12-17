@@ -339,8 +339,9 @@ textarea {
   width: 12px;
   height: 12px;
   border-radius: 50%;
+  /* Still on purpose: it is on the shared screen, and anything that moves
+     there would be sent to the assistant all the time. */
   background: var(--color-error);
-  animation: flare-pulse 1.6s ease-in-out infinite;
 }
 .btn-stop {
   font: inherit;
@@ -376,6 +377,8 @@ textarea {
 .beam-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .beam-head h2 { margin: 0; flex: 1; display: flex; align-items: center; gap: var(--space-3); font-size: 1.15rem; }
 .beam-status { font-size: 0.9rem; font-weight: 600; color: var(--color-text-muted); }
+.beam-delay { font-size: 0.9rem; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--color-text-muted); }
+.beam-live { display: contents; }
 .beam-asking { color: var(--color-amber); }
 .beam-viewing { color: var(--color-teal); }
 .beam-declined, .beam-ended { color: var(--color-error); }
@@ -389,10 +392,10 @@ textarea {
   background: #000;
   display: flex;
 }
-.beam-screen img { display: block; margin: auto; image-rendering: auto; }
-.beam-screen.zoom-fit img { max-width: 100%; max-height: 100%; object-fit: contain; }
-.beam-screen.zoom-100 img { width: auto; max-width: none; margin: 0; }
-.beam-screen.zoom-150 img { zoom: 1.5; max-width: none; margin: 0; }
+.beam-screen canvas { display: block; margin: auto; image-rendering: auto; }
+.beam-screen.zoom-fit canvas { max-width: 100%; max-height: 100%; object-fit: contain; }
+.beam-screen.zoom-100 canvas { width: auto; max-width: none; margin: 0; }
+.beam-screen.zoom-150 canvas { zoom: 1.5; max-width: none; margin: 0; }
 .beam-wait { margin: auto; padding: var(--space-6); max-width: 520px; text-align: center; color: var(--color-text-muted); }
 .beam-hint-form { display: flex; flex-direction: column; gap: var(--space-1); }
 .beam-hint-form .field-label { margin: 0; }
@@ -415,7 +418,7 @@ textarea {
 /* Beam control: the screen takes the assistant's clicks and keys. */
 .beam-screen.controlling { cursor: default; }
 .beam-screen.controlling:focus { outline: 2px solid var(--color-teal); outline-offset: -2px; }
-.beam-screen img { user-select: none; }
+.beam-screen canvas { user-select: none; }
 
 /* Beam minimized: a live thumbnail in the corner over the Lab Chart, so the
    queue and its buttons stay usable. */
@@ -447,7 +450,7 @@ textarea {
   cursor: pointer;
   overflow: hidden;
 }
-.beam-mini-screen img { width: 100%; height: 100%; object-fit: contain; }
+.beam-mini-screen canvas { width: 100%; height: 100%; object-fit: contain; }
 .beam-mini-screen .beam-wait { padding: var(--space-3); font-size: 0.85rem; }
 .beam-mini-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
 

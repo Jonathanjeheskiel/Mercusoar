@@ -92,4 +92,7 @@ export type ClientMessage =
   | { type: "beam_control_request"; id: number }
   | { type: "beam_control_answer"; allow: boolean }
   | { type: "beam_control_stop"; id?: number }
-  | { type: "beam_input"; id: number; input: BeamInput };
+  | { type: "beam_input"; id: number; input: BeamInput }
+  // Beam (assistants): frame `seq` is drawn, or (full) one is missing. The
+  // student PC waits for this before it sends more (beamScreen.ts, beam.rs).
+  | { type: "beam_ack"; id: number; seq: number; full: boolean };
