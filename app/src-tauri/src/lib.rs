@@ -9,6 +9,7 @@ mod logbook;
 mod secure;
 
 use std::net::{Ipv4Addr, UdpSocket};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -103,6 +104,9 @@ fn demo_pcs() -> Vec<u32> {
     demo::pcs()
 }
 
+/// The newest Logbook export of this run, for `open_export`.
+static LAST_EXPORT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 #[derive(Serialize)]
 struct LogbookExport {
     /// Where the CSV was saved.
@@ -119,7 +123,45 @@ async fn export_logbook(app: tauri::AppHandle) -> Result<LogbookExport, String> 
     let docs = app.path().document_dir().map_err(|e| format!("no Documents folder: {e}"))?;
     let out = docs.join("Mercusoar").join(format!("logbook-{}.csv", logbook::local_stamp()));
     let flares = logbook::export_file(&db, &out)?;
-    Ok(LogbookExport { path: out.display().to_string(), flares })
+    let path = out.display().to_string();
+    *LAST_EXPORT.lock().map_err(|_| "the last export is not known")? = Some(out);
+    Ok(LogbookExport { path, flares })
+}
+
+/// Opens the newest export in the PC's app for CSV files (usually Excel), or
+/// shows it selected in File Explorer. The page cannot choose the file: only
+/// one that `export_logbook` saved is ever opened.
+#[tauri::command]
+fn open_export(in_folder: bool) -> Result<(), String> {
+    let last = LAST_EXPORT.lock().map_err(|_| "the last export is not known")?.clone();
+    let path = last.ok_or("Export the Logbook first.")?;
+    if !path.exists() {
+        return Err("The file was moved or deleted. Export it again.".into());
+    }
+    explorer(&path, in_folder)
+}
+
+/// Explorer opens a file the same way as a double-click does.
+#[cfg(windows)]
+fn explorer(path: &Path, in_folder: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("explorer.exe")
+        // Explorer has its own rules for quotes, so they are written by hand.
+        .raw_arg(explorer_arg(path, in_folder))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("File Explorer did not start: {e}"))
+}
+
+#[cfg(not(windows))]
+fn explorer(_path: &Path, _in_folder: bool) -> Result<(), String> {
+    Err("This only works on Windows.".into())
+}
+
+/// Quoted, because names may hold spaces or commas (a quote cannot be in one).
+#[cfg(any(windows, test))]
+fn explorer_arg(path: &Path, in_folder: bool) -> String {
+    format!("{}\"{}\"", if in_folder { "/select," } else { "" }, path.display())
 }
 
 /// Looks for hubs on the local network for about 1.5 seconds.
@@ -375,14 +417,21 @@ pub fn run() {
                 let _ = bar_off(&webview.window());
             }
         })
-        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook, beam_start, beam_stop, beam_bar, beam_attention, beam_control, keylock_start, keylock_set, keylock_stop, demo_start, demo_stop, demo_pcs])
+        .invoke_handler(tauri::generate_handler![start_hub, load_config, find_hubs, hub_open, hub_send, hub_close, export_logbook, open_export, beam_start, beam_stop, beam_bar, beam_attention, beam_control, keylock_start, keylock_set, keylock_stop, demo_start, demo_stop, demo_pcs])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_config;
+    use super::{explorer_arg, parse_config};
+
+    #[test]
+    fn the_export_path_is_quoted_for_explorer() {
+        let path = std::path::Path::new(r"C:\Users\Lab PC, 1\Documents\Mercusoar\logbook.csv");
+        assert_eq!(explorer_arg(path, false), r#""C:\Users\Lab PC, 1\Documents\Mercusoar\logbook.csv""#);
+        assert_eq!(explorer_arg(path, true), r#"/select,"C:\Users\Lab PC, 1\Documents\Mercusoar\logbook.csv""#);
+    }
 
     #[test]
     fn accepts_student_and_both_assistant_seats() {
