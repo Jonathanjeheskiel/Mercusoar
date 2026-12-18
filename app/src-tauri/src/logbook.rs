@@ -213,10 +213,12 @@ fn has_column(conn: &Connection, column: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// This PC's local date and time as "2026-12-12-0930", for file names.
+/// This PC's local date and time as "2026-12-12-093005", for file names. With
+/// seconds, so a new export never has to replace one that is open in Excel
+/// (Excel locks it).
 pub fn local_stamp() -> String {
     Connection::open_in_memory()
-        .and_then(|c| c.query_row("SELECT strftime('%Y-%m-%d-%H%M', 'now', 'localtime')", [], |r| r.get(0)))
+        .and_then(|c| c.query_row("SELECT strftime('%Y-%m-%d-%H%M%S', 'now', 'localtime')", [], |r| r.get(0)))
         .unwrap_or_else(|_| "export".into())
 }
 

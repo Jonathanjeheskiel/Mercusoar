@@ -33,26 +33,23 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
   const [exported, setExported] = useState<LogbookExport | null>(null);
   const [exportError, setExportError] = useState("");
   const [exporting, setExporting] = useState(false);
-  const [pathCopied, setPathCopied] = useState(false);
 
   function exportLogbook() {
     setExporting(true);
     setExportError("");
-    setPathCopied(false);
     invoke<LogbookExport>("export_logbook")
       .then(setExported)
       .catch((e) => {
         setExported(null);
-        setExportError(String(e));
+        setExportError(`Could not export: ${e}`);
       })
       .finally(() => setExporting(false));
   }
 
-  function copyPath(path: string) {
-    navigator.clipboard
-      .writeText(path)
-      .then(() => setPathCopied(true))
-      .catch(() => setPathCopied(false)); // the path stays selectable by hand
+  /** Opens the file that was just exported, or its folder. */
+  function openExport(inFolder: boolean) {
+    setExportError("");
+    invoke("open_export", { inFolder }).catch((e) => setExportError(String(e)));
   }
 
   function copyFingerprint(text: string) {
@@ -236,15 +233,19 @@ export default function AssistantScreen({ seat, hostHub, hubAddress, passcode, o
               {exporting ? "Exporting…" : "Export Logbook (CSV)"}
             </button>
             {exported && (
-              <span>
-                Saved {exported.flares} Flare{exported.flares === 1 ? "" : "s"} to{" "}
-                <code className="mono export-path">{exported.path}</code>
-                <button className="btn-link" onClick={() => copyPath(exported.path)}>
-                  {pathCopied ? "Copied" : "Copy path"}
+              <>
+                <span title={exported.path}>
+                  Saved {exported.flares} Flare{exported.flares === 1 ? "" : "s"} in Documents\Mercusoar
+                </span>
+                <button className="btn-small" onClick={() => openExport(false)}>
+                  Open file
                 </button>
-              </span>
+                <button className="btn-small" onClick={() => openExport(true)}>
+                  Show in folder
+                </button>
+              </>
             )}
-            {exportError && <span className="error">Could not export: {exportError}</span>}
+            {exportError && <span className="error">{exportError}</span>}
           </div>
           <div className="logbook-strip">
             {demoPcs.length > 0 ? (
