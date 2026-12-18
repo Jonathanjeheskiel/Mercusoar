@@ -120,6 +120,7 @@ A help button on its own is not new. Classroom suites such as Veyon, NetSupport 
 | ✅ Built | **Beam**: after a Flare, the assistant who took it can ask to see that student's screen and send private hints. Nothing is shown until the student presses Allow, and a bar with a Stop button stays on screen |
 | ✅ Built | **Beam control**: the assistant may also click and type on the student's PC, only after a second approval, with its own Stop |
 | ✅ Built | **v0.5.1**: a student who sent a Flare sees their queue number, the same #N the assistants see, also while being helped |
+| ✅ Built | **v0.5.2**: the exported Logbook opens with one click (**Open file**, **Show in folder**) instead of a path to copy |
 | ✅ Built | **v0.5.0**: Beam stays live on a slow network, and during Beam control the keyboard is locked to the student's PC until the assistant taps Alt |
 | ✅ Built | **v0.4.0**: a question is required, Beam is about 5 times faster (up to 10 pictures a second), both Beam views can be minimized, and simulated students can be added from inside the app for a demo |
 | ✅ Built | **Confirm before cancel and release**: cancelling a Flare or releasing one asks first, in place, with the safe choice focused, so a misclick can't lose a student's place in line |
