@@ -9,8 +9,10 @@
   A student sends a Flare; the lab assistants see which PC needs help. Classmates see nothing.
 </p>
 
+<h3 align="center">🥈 2nd place at STACK 2026 by GDGoC ITB</h3>
+
 <p align="center">
-  STACK 2026 by GDGoC ITB · Case 1: Smarter Campus and Learning · BINUS University
+  Built by team jonathanfurry · Case 1: Smarter Campus and Learning · BINUS University
 </p>
 
 <p align="center">
